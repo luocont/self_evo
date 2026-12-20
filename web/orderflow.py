@@ -14,7 +14,7 @@ from microstructure.symbols import resolve
 
 BASE = 'https://fapi.binance.com'
 EOPT = 'https://eapi.binance.com'
-_client = httpx.Client(timeout=5)
+_TIMEOUT = httpx.Timeout(5.0, connect=3.0, pool=3.0)
 _HISTORY = Path(__file__).resolve().parents[1] / 'episodes_live' / 'derivatives.sqlite3'
 _SUPPORTED = ['5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d']
 _CACHE = {}
@@ -28,7 +28,8 @@ def _period(interval):
 
 def _get(path, _base=BASE, **params):
     try:
-        response = _client.get(_base + path, params=params)
+        with httpx.Client(timeout=_TIMEOUT) as client:
+            response = client.get(_base + path, params=params)
         if response.status_code == 200:
             return response.json()
     except (httpx.HTTPError, ValueError):

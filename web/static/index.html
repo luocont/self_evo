@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=22" />
+  <link rel="stylesheet" href="/static/style.css?v=23" />
   <script src="/static/vendor/lightweight-charts.js"></script>
 </head>
 <body>
@@ -171,12 +171,16 @@
           <button class="tab" data-tab="timeline">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>时间线
           </button>
+          <button class="tab" data-tab="pnl">
+            <svg viewBox="0 0 24 24"><path d="M4 18V9"/><path d="M9 18V5"/><path d="M14 18v-7"/><path d="M19 18V3"/><path d="m4 7 6-3 5 5 5-6"/></svg>收益
+          </button>
           <button class="tab" data-tab="settings">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>设置
           </button>
         </nav>
         <div class="tab-body">
           <div class="tab-page active" id="tab-decision">
+            <div id="binanceStatus"></div>
             <div id="decCards"></div>
             <section class="stream-box" id="streamBox">
               <div class="stream-head">
@@ -191,6 +195,7 @@
           </div>
           <div class="tab-page" id="tab-position"></div>
           <div class="tab-page" id="tab-timeline"></div>
+          <div class="tab-page" id="tab-pnl"></div>
           <div class="tab-page" id="tab-settings"></div>
         </div>
       </aside>
@@ -254,6 +259,6 @@
   <div class="toast" id="toast"></div>
 
   <script src="/static/bg.js?v=1"></script>
-  <script src="/static/app.js?v=62"></script>
+  <script src="/static/app.js?v=65"></script>
 </body>
 </html>

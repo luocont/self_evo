@@ -1,0 +1,766 @@
+import hashlib
+import hmac
+import json
+from decimal import Decimal
+from types import SimpleNamespace
+from urllib.parse import parse_qsl, urlsplit
+
+import httpx
+import pytest
+
+from sim.engine import Order, Position
+from web import binance_broker, live
+
+
+def _query(request):
+    query = urlsplit(str(request.url)).query
+    canonical, signature = query.rsplit("&signature=", 1)
+    expected = hmac.new(
+        b"test-secret", canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    assert signature == expected
+    return dict(parse_qsl(canonical))
+
+
+def test_binance_signing_and_market_order_params():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={
+            "orderId": 12345,
+            "status": "FILLED",
+            "executedQty": "0.81",
+            "avgPrice": "61.35",
+        })
+
+    config = {
+        "api_key": "test-key",
+        "secret_key": "test-secret",
+        "enabled": True,
+        "demo": True,
+        "margin_usdt": 10.0,
+        "leverage": 5,
+        "symbol": "SOLUSDT",
+        "base": "https://testnet.binancefuture.com",
+        "config_path": "",
+    }
+    client = binance_broker.BinanceClient(config, transport=httpx.MockTransport(handler))
+    result = client.place_market_order(
+        "SOLUSDT", "sell", "0.81", "bnt123abc", reduce_only=True
+    )
+    assert result["orderId"] == 12345
+    request = seen[0]
+    assert request.method == "POST"
+    assert request.url.path == "/fapi/v1/order"
+    assert request.headers["X-MBX-APIKEY"] == "test-key"
+    params = _query(request)
+    assert params["symbol"] == "SOLUSDT"
+    assert params["side"] == "SELL"
+    assert params["type"] == "MARKET"
+    assert params["quantity"] == "0.81"
+    assert params["newClientOrderId"] == "bnt123abc"
+    assert params["reduceOnly"] == "true"
+    assert "positionSide" not in params
+
+
+def test_binance_entry_limit_and_stop_order_params():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"orderId": 12346, "status": "NEW"})
+
+    config = {
+        "api_key": "test-key", "secret_key": "test-secret", "enabled": True,
+        "demo": True, "margin_usdt": 10.0, "leverage": 5, "symbol": "SOLUSDT",
+        "base": "https://testnet.binancefuture.com", "config_path": "",
+    }
+    client = binance_broker.BinanceClient(config, transport=httpx.MockTransport(handler))
+    client.place_entry_order("SOLUSDT", "buy", "0.83", "60.00", "limit", "bntElimit")
+    limit_params = _query(seen[-1])
+    assert limit_params["type"] == "LIMIT"
+    assert limit_params["timeInForce"] == "GTC"
+    assert limit_params["price"] == "60.00"
+    assert limit_params["quantity"] == "0.83"
+    assert "reduceOnly" not in limit_params
+
+    client.place_entry_order("SOLUSDT", "sell", "0.83", "60.00", "stop", "bntEstop")
+    stop_params = _query(seen[-1])
+    assert stop_params["type"] == "STOP_MARKET"
+    assert stop_params["stopPrice"] == "60.00"
+    assert stop_params["workingType"] == "CONTRACT_PRICE"
+    assert "price" not in stop_params
+
+
+def test_binance_conditional_orders_and_cancel_signature():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"algoId": 123, "code": "200"})
+        if "algoId" in str(request.url) or b"algoOrder" in request.content or "algoOrder" in str(request.url):
+            return httpx.Response(200, json={
+                "algoId": 123,
+                "clientAlgoId": "bntsabc",
+                "algoStatus": "NEW",
+            })
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"orderId": 123, "status": "CANCELED"})
+        return httpx.Response(200, json={"orderId": 123, "status": "NEW"})
+
+    config = {
+        "api_key": "test-key", "secret_key": "test-secret", "enabled": True,
+        "demo": True, "margin_usdt": 10.0, "leverage": 5, "symbol": "SOLUSDT",
+        "base": "https://testnet.binancefuture.com", "config_path": "",
+    }
+    client = binance_broker.BinanceClient(config, transport=httpx.MockTransport(handler))
+    client.place_stop_market(
+        "SOLUSDT", "sell", "60.72", "bntsabc", close_position=True
+    )
+    stop_params = _query(seen[-1])
+    assert seen[-1].url.path == "/fapi/v1/algoOrder"
+    assert stop_params["algoType"] == "CONDITIONAL"
+    assert stop_params["type"] == "STOP_MARKET"
+    assert stop_params["triggerPrice"] == "60.72"
+    assert stop_params["closePosition"] == "true"
+    assert stop_params["workingType"] == "CONTRACT_PRICE"
+    assert stop_params["clientAlgoId"] == "bntsabc"
+    assert "quantity" not in stop_params
+    assert "reduceOnly" not in stop_params
+
+    client.place_take_profit_market(
+        "SOLUSDT", "sell", "62.30", "bnt1abc",
+        close_position=False, quantity="0.40", reduce_only=True,
+    )
+    tp_params = _query(seen[-1])
+    assert tp_params["type"] == "TAKE_PROFIT_MARKET"
+    assert tp_params["triggerPrice"] == "62.30"
+    assert tp_params["quantity"] == "0.40"
+    assert tp_params["reduceOnly"] == "true"
+    assert "closePosition" not in tp_params
+
+    canceled = client.cancel_algo_order(clid="bntsabc")
+    assert canceled["code"] == "200"
+    assert seen[-1].method == "DELETE"
+    assert seen[-1].url.path == "/fapi/v1/algoOrder"
+    assert _query(seen[-1])["clientAlgoId"] == "bntsabc"
+
+
+def test_binance_position_snapshot_net_mode():
+    def handler(request):
+        return httpx.Response(200, json=[{
+            "symbol": "SOLUSDT",
+            "positionAmt": "-0.41",
+            "entryPrice": "61.25",
+            "unRealizedProfit": "0.12",
+            "leverage": "5",
+            "positionSide": "BOTH",
+            "liquidationPrice": "6200.5",
+            "marginType": "cross",
+        }])
+
+    config = {
+        "api_key": "a", "secret_key": "b", "enabled": True, "demo": True,
+        "margin_usdt": 10.0, "leverage": 5, "symbol": "SOLUSDT",
+        "base": "https://testnet.binancefuture.com", "config_path": "",
+    }
+    client = binance_broker.BinanceClient(config, transport=httpx.MockTransport(handler))
+    position, leverage = client.position_snapshot("SOLUSDT")
+    assert position["side"] == "sell"
+    assert position["quantity"] == Decimal("0.41")
+    assert position["avg_px"] == pytest.approx(61.25)
+    assert position["upl"] == pytest.approx(0.12)
+    assert position["liquidation_price"] == pytest.approx(6200.5)
+    assert position["margin_type"] == "cross"
+    assert leverage == 5.0
+
+
+def test_binance_bridge_rejects_production_base_and_hides_credentials(tmp_path):
+    prod_config = tmp_path / "prod.json"
+    prod_config.write_text(json.dumps({
+        "api_key": "very-secret-key",
+        "secret_key": "very-secret-value",
+        "enabled": True,
+        "base": "https://fapi.binance.com",
+        "margin_usdt": 10,
+        "leverage": 5,
+    }), encoding="utf-8")
+    blocked = binance_broker.BinanceExecutionBridge(config_file=prod_config)
+    assert not blocked.enabled
+    assert "真实盘" in blocked.status()["last_error"]
+
+    demo_config = tmp_path / "binance.json"
+    demo_config.write_text(json.dumps({
+        "api_key": "very-secret-key",
+        "secret_key": "very-secret-value",
+        "enabled": True,
+        "base": "https://testnet.binancefuture.com",
+        "margin_usdt": 10,
+        "leverage": 5,
+    }), encoding="utf-8")
+    bridge = binance_broker.BinanceExecutionBridge(config_file=demo_config)
+    output = json.dumps(bridge.status(), ensure_ascii=False)
+    assert "very-secret" not in output
+    assert bridge.enabled and bridge.configured
+    assert bridge.status()["margin_usdt"] == 10.0
+    assert bridge.status()["leverage"] == 5
+
+
+def test_binance_signal_transitions_mirror_to_demo(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        binance_broker.BRIDGE, "enqueue",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or True,
+    )
+
+    engine = object.__new__(live.LiveEngine)
+    engine.source = "binance"
+    engine.symbol = "SOLUSDT"
+    engine.price = 61.2
+    engine.runner = SimpleNamespace(
+        episode_id="unused",
+        ep=SimpleNamespace(episode_id="live_0001"),
+        state=SimpleNamespace(position=None, pending=None),
+        done=False,
+    )
+    engine._sync_binance_transition(None, False)
+    assert calls == []
+
+    pending = Order("limit", "buy", 60.8, 60.3, 61.5, 62.0)
+    engine.runner.state.pending = pending
+    engine._sync_binance_transition(None, False)
+    assert calls[-1][0][0] == "entry"
+    assert calls[-1][0][1] == "live_0001"
+    assert calls[-1][1]["entry"] == 60.8
+    assert calls[-1][1]["kind"] == "limit"
+    assert calls[-1][1]["sl"] == 60.3
+
+    engine.runner.state.pending = None
+    engine._sync_binance_transition(None, False, pending)
+    assert calls[-1][0][0] == "cancel_entry"
+    assert calls[-1][1]["entry"] == 60.8
+
+    position = Position("buy", 61.0, 60.5, 62.0, 63.0)
+    engine.runner.state.position = position
+    engine._sync_binance_transition(None, False)
+    assert calls[-1][0][0] == "open"
+    assert calls[-1][0][1] == "live_0001"
+    assert calls[-1][1]["side"] == "buy"
+    assert calls[-1][1]["symbol"] == "SOLUSDT"
+    assert calls[-1][1]["sl"] == 60.5
+    assert calls[-1][1]["tp1"] == 62.0
+    assert calls[-1][1]["tp2"] == 63.0
+
+    previous = Position("buy", 61.0, 60.5, 62.0, 63.0)
+    position.half_closed = True
+    engine._sync_binance_transition(previous, False)
+    assert calls[-1][0][0] == "half"
+    assert calls[-1][1]["half_closed"] is True
+
+    previous = Position("buy", 61.0, 60.5, 62.0, 63.0, half_closed=True)
+    position.tp2 = 64.0
+    engine._sync_binance_transition(previous, False)
+    assert calls[-1][0][0] == "protect"
+    assert calls[-1][1]["tp2"] == 64.0
+    assert calls[-1][1]["half_closed"] is True
+
+    previous = Position("buy", 61.0, 60.5, 62.0, 64.0, half_closed=True)
+    engine.runner.done = True
+    engine._sync_binance_transition(previous, False)
+    assert calls[-1][0][0] == "close"
+
+    calls.clear()
+    engine.symbol = "XAUUSDT"
+    engine._sync_binance_transition(None, False)
+    assert calls == []
+
+
+class FakeBinanceClient:
+    def __init__(self, *, liquidation_price=None, initial_position=None):
+        self.position_state = initial_position
+        self.liquidation_price = liquidation_price
+        self.leverage = 5.0
+        self.calls = []
+        self.orders = {}
+        self._next_id = 100
+        self.hedge = False
+
+    def _new_id(self):
+        self._next_id += 1
+        return str(self._next_id)
+
+    def position_snapshot(self, symbol):
+        return self.position_state, self.leverage
+
+    def position(self, symbol):
+        return self.position_state
+
+    def set_cross_margin(self, symbol):
+        self.calls.append(("margin", symbol))
+        return "cross"
+
+    def ensure_leverage(self, symbol, leverage):
+        self.calls.append(("leverage", symbol, leverage))
+        self.leverage = float(leverage)
+        return leverage
+
+    def price(self, symbol):
+        return 61.35
+
+    def is_hedge_mode(self):
+        return self.hedge
+
+    def place_market_order(self, symbol, side, quantity, clid, *,
+                           reduce_only=False, position_side=None):
+        self.calls.append(("market", {
+            "symbol": symbol, "side": side, "quantity": quantity, "clid": clid,
+            "reduce_only": reduce_only, "position_side": position_side,
+        }))
+        qty = Decimal(str(quantity))
+        if side == "buy":
+            self.position_state = {
+                "side": "buy", "quantity": qty, "avg_px": 61.35, "upl": 0.0,
+                "position_side": "BOTH", "leverage": self.leverage,
+                "liquidation_price": self.liquidation_price, "margin_type": "cross",
+            }
+        elif self.position_state is not None:
+            remaining = self.position_state["quantity"] - qty
+            if remaining <= Decimal("0.0001"):
+                self.position_state = None
+            else:
+                self.position_state = dict(self.position_state, quantity=remaining)
+        return {"orderId": self._new_id(), "status": "NEW"}
+
+    def place_entry_order(self, symbol, side, quantity, price, kind, clid,
+                          position_side=None):
+        order_id = self._new_id()
+        row = {
+            "orderId": order_id,
+            "clientOrderId": clid,
+            "status": "NEW",
+            "type": "LIMIT" if kind == "limit" else "STOP_MARKET",
+            "side": side.upper(),
+            "origQty": quantity,
+            "price": price if kind == "limit" else "0",
+            "stopPrice": price if kind == "stop" else "0",
+            "positionSide": position_side or "BOTH",
+        }
+        self.orders[clid] = row
+        self.calls.append(("entry", {
+            "symbol": symbol, "side": side, "quantity": quantity,
+            "price": price, "kind": kind, "clid": clid,
+            "position_side": position_side,
+        }))
+        return row
+
+    def await_order(self, symbol, *, order_id="", clid="", timeout=10.0):
+        return {
+            "orderId": order_id, "status": "FILLED",
+            "executedQty": "0.81", "avgPrice": "61.35",
+        }
+
+    def get_order(self, symbol, *, order_id="", clid=""):
+        if clid and clid in self.orders:
+            return self.orders[clid]
+        return None
+
+    def get_algo_order(self, symbol, *, algo_id="", clid=""):
+        if clid and clid in self.orders:
+            return self.orders[clid]
+        if algo_id:
+            for row in self.orders.values():
+                if str(row.get("algoId") or row.get("orderId") or "") == str(algo_id):
+                    return row
+        return None
+
+    def place_stop_market(self, symbol, side, stop_price, clid, *,
+                          close_position=True, quantity=None,
+                          reduce_only=False, position_side=None):
+        order_id = self._new_id()
+        row = {
+            "algoId": order_id, "algoStatus": "NEW", "clientAlgoId": clid,
+            "orderType": "STOP_MARKET", "triggerPrice": stop_price,
+            "side": side.upper(), "quantity": quantity or "0.0",
+            "closePosition": close_position, "reduceOnly": reduce_only,
+            "positionSide": position_side or "BOTH",
+        }
+        self.orders[clid] = row
+        self.calls.append(("stop", {
+            "symbol": symbol, "side": side, "stop_price": stop_price,
+            "clid": clid, "close_position": close_position,
+            "quantity": quantity, "reduce_only": reduce_only,
+            "position_side": position_side,
+        }))
+        return row
+
+    def place_take_profit_market(self, symbol, side, stop_price, clid, *,
+                                 close_position=False, quantity=None,
+                                 reduce_only=True, position_side=None):
+        order_id = self._new_id()
+        row = {
+            "algoId": order_id, "algoStatus": "NEW", "clientAlgoId": clid,
+            "orderType": "TAKE_PROFIT_MARKET", "triggerPrice": stop_price,
+            "side": side.upper(), "quantity": quantity or "0.0",
+            "closePosition": close_position, "reduceOnly": reduce_only,
+            "positionSide": position_side or "BOTH",
+        }
+        self.orders[clid] = row
+        self.calls.append(("take_profit", {
+            "symbol": symbol, "side": side, "stop_price": stop_price,
+            "clid": clid, "close_position": close_position,
+            "quantity": quantity, "reduce_only": reduce_only,
+            "position_side": position_side,
+        }))
+        return row
+
+    def cancel_bridge_orders(self, symbol, *, keep_order_ids=None, prefixes=None):
+        keep = {str(item) for item in (keep_order_ids or ()) if str(item)}
+        self.calls.append(("cancel_bridge", symbol, tuple(prefixes or ())))
+        canceled = []
+        for clid, row in list(self.orders.items()):
+            if prefixes is not None and not clid.startswith(prefixes):
+                continue
+            if str(row.get("algoId") or row.get("orderId") or "") in keep:
+                continue
+            self.orders.pop(clid, None)
+            canceled.append(row.get("algoId") or row.get("orderId"))
+        return canceled
+
+    def open_orders(self, symbol):
+        return list(self.orders.values())
+
+    def open_algo_orders(self, symbol):
+        return list(self.orders.values())
+
+    def bridge_orders(self, symbol):
+        rows = []
+        for row in self.orders.values():
+            item = dict(row)
+            item["clientOrderId"] = str(
+                row.get("clientAlgoId") or row.get("clientOrderId") or ""
+            )
+            item["orderId"] = str(row.get("algoId") or row.get("orderId") or "")
+            item["status"] = str(row.get("algoStatus") or row.get("status") or "")
+            rows.append(item)
+        return rows
+
+
+def _bridge(tmp_path, client):
+    config_file = tmp_path / "binance.json"
+    config_file.write_text(json.dumps({
+        "api_key": "k", "secret_key": "s", "enabled": True,
+        "base": "https://testnet.binancefuture.com",
+        "margin_usdt": 10, "leverage": 5, "symbol": "SOLUSDT",
+    }), encoding="utf-8")
+    bridge = binance_broker.BinanceExecutionBridge(config_file=config_file)
+    bridge._client = client
+    bridge._instruments["SOLUSDT"] = {
+        "symbol": "SOLUSDT",
+        "step_size": Decimal("0.01"),
+        "min_qty": Decimal("0.01"),
+        "max_qty": Decimal("1000000"),
+        "min_notional": Decimal("5"),
+        "tick_size": Decimal("0.01"),
+        "quantity_precision": 2,
+        "price_precision": 4,
+    }
+    return bridge
+
+
+class FakePnlClient:
+    def __init__(self):
+        self.calls = 0
+
+    def account(self):
+        return {
+            "total_eq": 5000.75,
+            "usdt_eq": 5000.75,
+            "usdt_avail": 4990.75,
+            "usdt_wallet": 5001.15,
+            "upl": -0.40,
+        }
+
+    def income_history(self):
+        self.calls += 1
+        return [
+            {"asset": "USDT", "income": "5000", "incomeType": "TRANSFER",
+             "time": 1000, "symbol": "", "info": "TRANSFER"},
+            {"asset": "USDT", "income": "1.25", "incomeType": "REALIZED_PNL",
+             "time": 2000, "symbol": "SOLUSDT", "info": "trade-1"},
+            {"asset": "USDT", "income": "-0.05", "incomeType": "COMMISSION",
+             "time": 2000, "symbol": "SOLUSDT", "info": "trade-1"},
+            {"asset": "USDT", "income": "-0.02", "incomeType": "FUNDING_FEE",
+             "time": 3000, "symbol": "SOLUSDT", "info": "funding"},
+            {"asset": "USDT", "income": "-0.03", "incomeType": "COMMISSION",
+             "time": 4000, "symbol": "SOLUSDT", "info": "trade-2"},
+        ]
+
+
+def test_binance_pnl_summary_aggregates_income_and_unrealized(tmp_path):
+    client = FakePnlClient()
+    bridge = _bridge(tmp_path, client)
+    summary = bridge.pnl_summary(force=True)
+    assert summary["ok"] is True
+    assert summary["cumulative_pnl"] == pytest.approx(0.75)
+    assert summary["trading_income"] == pytest.approx(1.15)
+    assert summary["realized_pnl"] == pytest.approx(1.25)
+    assert summary["commission"] == pytest.approx(-0.08)
+    assert summary["funding_fee"] == pytest.approx(-0.02)
+    assert summary["other_income"] == pytest.approx(0.0)
+    assert summary["unrealized_pnl"] == pytest.approx(-0.40)
+    assert summary["net_deposits"] == pytest.approx(5000.0)
+    assert summary["return_pct"] == pytest.approx(0.015)
+    assert summary["income_count"] == 5
+    assert summary["recent_income"][0]["time"] == 4000
+    assert client.calls == 1
+    cached = bridge.pnl_summary()
+    assert cached["cached"] is True
+    assert client.calls == 1
+
+
+def _open_event():
+    return {
+        "key": "live_0001:open:SOLUSDT",
+        "action": "open",
+        "episode_id": "live_0001",
+        "symbol": "SOLUSDT",
+        "side": "buy",
+        "sl": 60.72,
+        "tp1": 62.30,
+        "tp2": 63.00,
+        "half_closed": False,
+        "clOrdId": "bntabc123",
+        "status": "queued",
+        "attempts": 0,
+        "attempted": False,
+        "created_at": 1.0,
+    }
+
+
+def test_binance_open_places_aligned_bracket_orders(tmp_path):
+    client = FakeBinanceClient()
+    bridge = _bridge(tmp_path, client)
+    result = bridge._sync_open(_open_event())
+    assert result["status"] == "filled"
+    assert result["quantity"] == "0.81"
+    assert ("margin", "SOLUSDT") in client.calls
+    assert ("leverage", "SOLUSDT", 5) in client.calls
+    market_calls = [call for call in client.calls if call[0] == "market"]
+    assert market_calls[0][1]["side"] == "buy"
+    assert market_calls[0][1]["quantity"] == "0.81"
+    stop_calls = [call[1] for call in client.calls if call[0] == "stop"]
+    assert len(stop_calls) == 1
+    assert stop_calls[0]["stop_price"] == "60.72"
+    assert stop_calls[0]["side"] == "sell"
+    assert stop_calls[0]["close_position"] is True
+    tp_calls = [call[1] for call in client.calls if call[0] == "take_profit"]
+    assert {call["stop_price"] for call in tp_calls} == {"62.30", "63.00"}
+    full_tp = next(call for call in tp_calls if call["stop_price"] == "63.00")
+    half_tp = next(call for call in tp_calls if call["stop_price"] == "62.30")
+    assert full_tp["close_position"] is True
+    assert half_tp["close_position"] is False
+    assert half_tp["quantity"] == "0.4"
+    assert half_tp["reduce_only"] is True
+
+
+def test_binance_entry_order_waits_for_fill_and_can_be_canceled(tmp_path):
+    client = FakeBinanceClient()
+    bridge = _bridge(tmp_path, client)
+    event = {
+        "key": "live_0001:entry:limit:SOLUSDT",
+        "action": "entry",
+        "episode_id": "live_0001",
+        "symbol": "SOLUSDT",
+        "side": "buy",
+        "kind": "limit",
+        "entry": 60.0,
+        "sl": 59.5,
+        "tp1": 61.0,
+        "tp2": 61.5,
+        "clOrdId": "bntEtest123",
+        "status": "queued",
+        "attempts": 0,
+        "attempted": False,
+        "created_at": 1.0,
+    }
+    result = bridge._sync_entry(event)
+    assert result["status"] == "pending"
+    entry_calls = [call[1] for call in client.calls if call[0] == "entry"]
+    assert len(entry_calls) == 1
+    assert entry_calls[0]["kind"] == "limit"
+    assert entry_calls[0]["quantity"] == "0.83"
+    assert entry_calls[0]["price"] == "60.00"
+    assert client.position_state is None
+    assert "bntEtest123" in client.orders
+
+    canceled = bridge._sync_cancel_entry({
+        **event, "action": "cancel_entry", "key": "live_0001:cancel_entry:SOLUSDT",
+    })
+    assert canceled["status"] == "canceled"
+    assert client.orders == {}
+
+
+def test_binance_protect_reuses_matching_bracket_orders(tmp_path):
+    client = FakeBinanceClient()
+    bridge = _bridge(tmp_path, client)
+    opened = bridge._sync_open(_open_event())
+    before_ids = {
+        opened["protection"]["sl_order_id"],
+        opened["protection"]["tp1_order_id"],
+        opened["protection"]["tp2_order_id"],
+    }
+    protect_event = {
+        **_open_event(),
+        "key": "live_0001:protect:same:SOLUSDT",
+        "action": "protect",
+        "clOrdId": "bntprotect123",
+    }
+    result = bridge._sync_protect(protect_event)
+    after_ids = {
+        result["protection"]["sl_order_id"],
+        result["protection"]["tp1_order_id"],
+        result["protection"]["tp2_order_id"],
+    }
+    assert after_ids == before_ids
+    assert len([call for call in client.calls if call[0] == "stop"]) == 1
+    assert len([call for call in client.calls if call[0] == "take_profit"]) == 2
+
+
+def test_binance_open_aborts_when_liquidation_precedes_stop_loss(tmp_path):
+    client = FakeBinanceClient(liquidation_price=60.80)
+    bridge = _bridge(tmp_path, client)
+    with pytest.raises(binance_broker.BinanceBridgeError, match="强平价"):
+        bridge._sync_open(_open_event())
+    market_calls = [call for call in client.calls if call[0] == "market"]
+    assert len(market_calls) == 2
+    assert market_calls[1][1]["side"] == "sell"
+    assert market_calls[1][1]["reduce_only"] is True
+    assert client.position_state is None
+    assert not any(call[0] in {"stop", "take_profit"} for call in client.calls)
+
+
+def test_binance_open_aborts_when_exchange_leverage_mismatches(tmp_path):
+    position = {
+        "side": "buy", "quantity": Decimal("0.81"), "avg_px": 61.35, "upl": 0.0,
+        "position_side": "BOTH", "leverage": 3.0,
+        "liquidation_price": None, "margin_type": "cross",
+    }
+    client = FakeBinanceClient(initial_position=position)
+    bridge = _bridge(tmp_path, client)
+    with pytest.raises(binance_broker.BinanceBridgeError, match="杠杆"):
+        bridge._sync_open(_open_event())
+    market_calls = [call for call in client.calls if call[0] == "market"]
+    assert len(market_calls) == 1
+    assert market_calls[0][1]["side"] == "sell"
+    assert market_calls[0][1]["reduce_only"] is True
+    assert client.position_state is None
+
+
+def test_binance_open_emergency_closes_when_protection_placement_fails(tmp_path):
+    client = FakeBinanceClient()
+
+    def fail_stop(*args, **kwargs):
+        raise binance_broker.BinanceBridgeError("模拟保护单拒绝")
+
+    client.place_stop_market = fail_stop
+    bridge = _bridge(tmp_path, client)
+    with pytest.raises(binance_broker.BinanceBridgeError, match="避免继续裸仓"):
+        bridge._sync_open(_open_event())
+    market_calls = [call for call in client.calls if call[0] == "market"]
+    assert len(market_calls) == 2
+    assert market_calls[0][1]["side"] == "buy"
+    assert market_calls[1][1]["side"] == "sell"
+    assert market_calls[1][1]["reduce_only"] is True
+    assert client.position_state is None
+
+
+def test_binance_close_keeps_protection_until_market_close_succeeds(tmp_path):
+    position = {
+        "side": "buy", "quantity": Decimal("0.81"), "avg_px": 61.35, "upl": 0.0,
+        "position_side": "BOTH", "leverage": 5.0,
+        "liquidation_price": None, "margin_type": "cross",
+    }
+    client = FakeBinanceClient(initial_position=position)
+    client.orders = {
+        "bntsold": {"orderId": "901", "status": "NEW", "clientOrderId": "bntsold"},
+        "bnt2old": {"orderId": "902", "status": "NEW", "clientOrderId": "bnt2old"},
+    }
+    bridge = _bridge(tmp_path, client)
+    event = {
+        "key": "live_0001:close:SOLUSDT", "action": "close",
+        "episode_id": "live_0001", "symbol": "SOLUSDT", "side": "buy",
+        "clOrdId": "bntclose123", "status": "queued", "attempts": 0,
+        "attempted": False, "created_at": 1.0,
+    }
+    result = bridge._sync_close(event)
+    assert result["status"] == "filled"
+    assert client.calls[0][0] == "market"
+    assert client.calls[1][0] == "cancel_bridge"
+    assert client.position_state is None
+    assert client.orders == {}
+
+
+def test_binance_half_event_skips_duplicate_reduce_when_exchange_tp1_filled(tmp_path):
+    position = {
+        "side": "buy", "quantity": Decimal("0.40"), "avg_px": 61.35, "upl": 0.0,
+        "position_side": "BOTH", "leverage": 5.0,
+        "liquidation_price": None, "margin_type": "cross",
+    }
+    client = FakeBinanceClient(initial_position=position)
+    bridge = _bridge(tmp_path, client)
+    bridge._state["episodes"]["live_0001"] = {"open_quantity": "0.81"}
+    event = {
+        "key": "live_0001:half:SOLUSDT",
+        "action": "half",
+        "episode_id": "live_0001",
+        "symbol": "SOLUSDT",
+        "side": "buy",
+        "sl": 60.72,
+        "tp1": 62.30,
+        "tp2": 63.00,
+        "clOrdId": "bnthalf123",
+        "status": "queued",
+        "attempts": 0,
+        "attempted": False,
+        "created_at": 1.0,
+    }
+    result = bridge._sync_half(event)
+    assert result["status"] == "already_half"
+    assert not any(call[0] == "market" for call in client.calls)
+    tp_calls = [call[1] for call in client.calls if call[0] == "take_profit"]
+    assert {call["stop_price"] for call in tp_calls} == {"63.00"}
+    stop_calls = [call[1] for call in client.calls if call[0] == "stop"]
+    assert len(stop_calls) == 1
+    assert stop_calls[0]["stop_price"] == "60.72"
+
+
+def test_binance_protect_backfills_open_quantity_for_legacy_state(tmp_path):
+    position = {
+        "side": "buy", "quantity": Decimal("0.82"), "avg_px": 60.28, "upl": 0.0,
+        "position_side": "BOTH", "leverage": 5.0,
+        "liquidation_price": None, "margin_type": "cross",
+    }
+    client = FakeBinanceClient(initial_position=position)
+    bridge = _bridge(tmp_path, client)
+    bridge._state["episodes"]["live_0001"] = {"sl": 59.5, "tp1": 61.55, "tp2": 62.0}
+    event = {
+        "key": "live_0001:protect:test:SOLUSDT",
+        "action": "protect",
+        "episode_id": "live_0001",
+        "symbol": "SOLUSDT",
+        "side": "buy",
+        "sl": 59.5,
+        "tp1": 61.55,
+        "tp2": 62.0,
+        "half_closed": False,
+        "clOrdId": "bntprotect123",
+        "status": "queued",
+        "attempts": 0,
+        "attempted": False,
+        "created_at": 1.0,
+    }
+    bridge._sync_protect(event)
+    episode = bridge._episode_state("live_0001")
+    assert episode["open_quantity"] == "0.82"

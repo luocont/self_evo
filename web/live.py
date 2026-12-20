@@ -32,6 +32,7 @@ from . import heat as HEAT
 from . import mt5_feed as MT5
 from . import tradingview_feed as TV
 from . import live_checkpoint as checkpoint
+from . import binance_broker as BNB
 
 ROOT = C.ROOT
 LIVE_EP_DIR = ROOT / "episodes_live"
@@ -184,6 +185,7 @@ SOURCES = [(DEFAULT_SOURCE, "币安现货"), ("binance", "币安合约"), ("mt5"
 _SOURCE_NAMES = dict(SOURCES)
 _FEEDS = {DEFAULT_SOURCE: SPOT, "binance": F, "mt5": MT5, "tradingview": TV}
 _BINANCE_SOURCES = {DEFAULT_SOURCE, "binance"}
+_BINANCE_EXECUTION_SYMBOLS = {"SOLUSDT": "SOLUSDT"}
 
 
 def _normalize_symbol(symbol: str, source: str) -> str | None:
@@ -350,6 +352,26 @@ class LiveEngine:
     def heat(self):
         return self._heat_feeds.get(self.source)
 
+    def _binance_execution_symbol(self) -> str | None:
+        if self.source not in _BINANCE_SOURCES:
+            return None
+        return _BINANCE_EXECUTION_SYMBOLS.get(self.symbol.upper())
+
+    def _binance_execution_state(self) -> dict:
+        symbol = self._binance_execution_symbol()
+        if symbol is None:
+            return {
+                "active": False,
+                "enabled": bool(BNB.BRIDGE.enabled),
+                "configured": bool(BNB.BRIDGE.configured),
+                "signal_source": self.source,
+                "symbol": "",
+            }
+        data = BNB.BRIDGE.status(symbol)
+        data["active"] = bool(data.get("enabled"))
+        data["signal_source"] = self.source
+        return data
+
     def _bootstrap(self):
         if self.source == 'mt5':
             actual = MT5.resolve(self.symbol)
@@ -366,6 +388,9 @@ class LiveEngine:
             raise RuntimeError(f"{self.symbol} 历史行情不足，等待至少 {C.WARMUP_BARS} 根主周期 K 线")
         m, h = F.add_indicators(m, self.interval), F.add_indicators(h, self.high_interval)
         price = fm["close"] if fm else float(m["close"].iloc[-1])
+        bin_symbol = self._binance_execution_symbol()
+        if bin_symbol:
+            BNB.BRIDGE.set_market(bin_symbol)
         if self._stop_event.is_set():
             return
         if self.heat is not None:
@@ -388,6 +413,16 @@ class LiveEngine:
             self.price = price
             self.error = ""
             self.connectivity_failed = False
+        if bin_symbol and self.runner is not None and self.runner.state.position is not None:
+            self._sync_binance_transition(None, False)
+            pos = self.runner.state.position
+            if self.runner.ep is not None:
+                BNB.BRIDGE.enqueue(
+                    "protect", self.runner.ep.episode_id,
+                    side=pos.side, symbol=bin_symbol, price=self.price,
+                    sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                    half_closed=bool(pos.half_closed),
+                )
 
     def _save_active(self):
         path = getattr(self, '_checkpoint_path', None)
@@ -759,6 +794,8 @@ class LiveEngine:
                 previous_half_closed=previous_half_closed,
                 bar_close=float(df['close'].iloc[j]),
             )
+        else:
+            self._sync_binance_transition(previous_position, previous_done, previous_order)
         return 0
 
     def _dispatch_feishu(self, messages: list[str], name: str = "feishu-notify"):
@@ -834,6 +871,7 @@ class LiveEngine:
     def _notify_step_events(self, previous_order, previous_position,
                             previous_done: bool, previous_half_closed: bool, bar_close: float):
         # 按单根 K 线真实发生顺序推送：成交 → 半仓/平仓 → 修改止盈止损 → 新挂单/更新挂单
+        self._sync_binance_transition(previous_position, previous_done, previous_order)
         msgs = [
             m for m in (
                 self._build_fill_msg(previous_position, previous_order),
@@ -843,6 +881,64 @@ class LiveEngine:
             ) if m
         ]
         self._dispatch_feishu(msgs)
+
+    def _sync_binance_transition(self, previous_position, previous_done: bool,
+                                 previous_order=None):
+        """币安 K 线驱动策略，策略状态变化时同步到币安模拟盘。"""
+        bin_symbol = self._binance_execution_symbol()
+        r = self.runner
+        if bin_symbol is None or r is None or r.ep is None:
+            return
+        pos = r.state.position
+        pending = r.state.pending if pos is None else None
+        eid = r.ep.episode_id
+        had = previous_position is not None
+        has = pos is not None
+        opened = not had and has
+        if pending is not None:
+            BNB.BRIDGE.enqueue(
+                "entry", eid, side=pending.side, symbol=bin_symbol,
+                price=self.price, entry=pending.entry, kind=pending.kind,
+                sl=pending.sl, tp1=pending.tp1, tp2=pending.tp2,
+            )
+        elif previous_order is not None and not has and not opened:
+            BNB.BRIDGE.enqueue(
+                "cancel_entry", eid, side=previous_order.side, symbol=bin_symbol,
+                price=self.price, entry=previous_order.entry, kind=previous_order.kind,
+                sl=previous_order.sl, tp1=previous_order.tp1, tp2=previous_order.tp2,
+            )
+        if opened:
+            BNB.BRIDGE.enqueue(
+                "open", eid, side=pos.side, symbol=bin_symbol, price=self.price,
+                sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                half_closed=bool(pos.half_closed),
+            )
+        half_event = (
+            has and pos.half_closed and (not had or not previous_position.half_closed)
+        )
+        if half_event:
+            BNB.BRIDGE.enqueue(
+                "half", eid, side=pos.side, symbol=bin_symbol, price=self.price,
+                sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2, half_closed=True,
+            )
+        modified = (
+            has and had and not r.done and not opened and not half_event
+            and any(
+                getattr(pos, field) != getattr(previous_position, field)
+                for field in ("sl", "tp1", "tp2")
+            )
+        )
+        if modified:
+            BNB.BRIDGE.enqueue(
+                "protect", eid, side=pos.side, symbol=bin_symbol, price=self.price,
+                sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                half_closed=bool(pos.half_closed),
+            )
+        if has and r.done and not previous_done:
+            BNB.BRIDGE.enqueue("close", eid, side=pos.side, symbol=bin_symbol, price=self.price)
+        elif had and not has:
+            BNB.BRIDGE.enqueue("close", eid, side=previous_position.side,
+                               symbol=bin_symbol, price=self.price)
 
     def _notify_order(self, previous_order):
         msg = self._build_order_msg(previous_order)
@@ -1062,6 +1158,20 @@ class LiveEngine:
 
     def _abandon(self, why: str):
         r = self.runner
+        bin_symbol = self._binance_execution_symbol()
+        if (bin_symbol and r is not None and r.ep is not None
+                and r.state.pending is not None):
+            order = r.state.pending
+            BNB.BRIDGE.enqueue(
+                "cancel_entry", r.ep.episode_id, side=order.side,
+                symbol=bin_symbol, price=self.price, entry=order.entry,
+                kind=order.kind, sl=order.sl, tp1=order.tp1, tp2=order.tp2,
+            )
+        if bin_symbol and r is not None and r.ep is not None and r.state.position is not None:
+            BNB.BRIDGE.enqueue(
+                "close", r.ep.episode_id, side=r.state.position.side,
+                symbol=bin_symbol, price=self.price,
+            )
         if r is not None and r.ep is not None:
             if not r.done:
                 r._finish(why)
@@ -1407,11 +1517,13 @@ class LiveEngine:
             if req is not None and (req["source"], req["symbol"], req["interval"]) != (self.source, self.symbol, self.interval):
                 return {"booting": True, "source": req["source"], "symbol": req["symbol"],
                         "interval": req["interval"], "error": "正在切换市场…",
-                        "connectivity_failed": False}
+                        "connectivity_failed": False,
+                        "binance_execution": self._binance_execution_state()}
             if self.m15 is None:
                 return {"booting": True, "source": self.source, "symbol": self.symbol,
                         "interval": self.interval, "error": self.error,
-                        "connectivity_failed": self.connectivity_failed}
+                        "connectivity_failed": self.connectivity_failed,
+                        "binance_execution": self._binance_execution_state()}
             r = self.runner
             plan = r.plan if r else None
             st = r.state if r else None
@@ -1475,6 +1587,7 @@ class LiveEngine:
                 "last_decision": last_dec,
                 "timeline": steps,
                 "history": history[-8:],
+                "binance_execution": self._binance_execution_state(),
             }
 
     def _view_pos_pend(self, st):

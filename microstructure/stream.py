@@ -5,9 +5,11 @@ from collections import deque
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -15,6 +17,35 @@ from .orderbook import OrderBook, OutOfSync
 from .profile import from_trades
 
 log = logging.getLogger(__name__)
+
+
+def websocket_proxy_kwargs() -> dict:
+    """Read standard HTTP proxy variables for websocket-client connections."""
+    raw = next(
+        (value.strip() for value in (
+            os.getenv("HTTPS_PROXY"),
+            os.getenv("https_proxy"),
+            os.getenv("HTTP_PROXY"),
+            os.getenv("http_proxy"),
+        ) if value and value.strip()),
+        "",
+    )
+    if not raw:
+        return {}
+    parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return {}
+    kwargs = {
+        "http_proxy_host": parsed.hostname,
+        "http_proxy_port": parsed.port or (443 if parsed.scheme.lower() == "https" else 80),
+        "proxy_type": "http",
+    }
+    if parsed.username is not None:
+        kwargs["http_proxy_auth"] = (
+            unquote(parsed.username),
+            unquote(parsed.password or ""),
+        )
+    return kwargs
 
 
 def _events(trades, book, now):
@@ -65,8 +96,9 @@ class MarketStream:
                 return
             self._stop.clear()
             self._errors.clear()
+            proxy = websocket_proxy_kwargs()
             self._threads = [threading.Thread(target=self._worker,
-                              args=(kind, websocket.create_connection), daemon=True,
+                              args=(kind, websocket.create_connection, proxy), daemon=True,
                               name=f'{self.symbol}-{kind}') for kind in ('depth', 'trade')]
             for t in self._threads:
                 t.start()
@@ -102,13 +134,13 @@ class MarketStream:
         response.raise_for_status()
         return OrderBook(response.json(), self.spot)
 
-    def _worker(self, kind, connect):
+    def _worker(self, kind, connect, proxy=None):
         delay = 1
         while not self._stop.is_set():
             ws = None
             started = time.monotonic()
             try:
-                ws = connect(self._url(kind), timeout=8)
+                ws = connect(self._url(kind), timeout=8, **(proxy or {}))
                 ws.settimeout(60)
                 with self._lock:
                     self._sockets[kind] = ws

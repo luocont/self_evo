@@ -482,7 +482,7 @@
     $('summaryText').textContent = '等待第一次决策…';
     $('streamSub').textContent = '等待下一根';
     $('posDot').classList.remove('on');
-    ['decCards', 'tab-position', 'tab-timeline', 'tab-settings', 'hiTf', 'tfChip', 'marketSource',
+    ['binanceStatus', 'decCards', 'tab-position', 'tab-timeline', 'tab-settings', 'hiTf', 'tfChip', 'marketSource',
       'baseTag', 'highTag', 'cdLabel'].forEach(id => $(id).replaceChildren());
     ['symName', 'price', 'cdNum'].forEach(id => $(id).textContent = '—');
     $('cdProg').style.strokeDashoffset = '119.4';
@@ -710,7 +710,7 @@
     curPlan = s.plan && s.ai.phase !== "skipping" ? s.plan : null;
     setPriceLines(s);
     setEvents(s);
-    renderDecision(s); renderPosition(s); renderTimeline(s); renderSummary(s);
+    renderBinance(s.binance_execution); renderDecision(s); renderPosition(s); renderTimeline(s); renderSummary(s);
     if (s.error && !s.connectivity_failed) toast(s.error);
   }
 
@@ -844,6 +844,47 @@
       h += `</div>`;
     }
     $("decCards").innerHTML = h;
+  }
+
+  function renderBinance(x) {
+    const host = $("binanceStatus");
+    if (!host) return;
+    if (!x || (!x.active && !x.configured)) { host.innerHTML = ""; return; }
+    const online = x.active && x.connected;
+    const badge = !x.active ? '<span class="badge b-hold">未启用</span>'
+      : online ? '<span class="badge b-buy">已连接</span>'
+      : '<span class="badge b-tp1">连接中</span>';
+    const side = x.position_side === "buy" ? "多" : x.position_side === "sell" ? "空" : "";
+    const qty = Number(x.position_contracts).toLocaleString("en-US", {maximumFractionDigits: 6});
+    const pos = side
+      ? `${side} ${qty} ${esc(x.symbol || "")}${x.position_avg_px ? " · 均价 " + fx(x.position_avg_px) : ""}`
+      : Number(x.entry_orders || 0) > 0
+        ? `入场挂单${x.entry_price ? " @ " + fx(x.entry_price) : ""} · 等待成交`
+        : "空仓";
+    const usdtEq = x.usdt_equity ?? x.account_equity;
+    const equity = usdtEq == null ? "—" : Number(usdtEq).toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " USDT";
+    const size = x.active
+      ? `保证金 ${x.margin_usdt} USDT × ${x.leverage}x · 名义 ${x.order_notional_usdt} USDT`
+      : "—";
+    const marginType = x.margin_type === "isolated" ? "逐仓" : x.margin_type === "cross" ? "全仓" : "—";
+    const prot = !x.position_side ? (Number(x.entry_orders || 0) > 0
+      ? "等待入场挂单成交" : "空仓") : x.protection_state === "active"
+      ? "SL / TP 保护单已挂" : x.protection_state === "sl_only" ? "仅 SL 已挂"
+      : x.protection_state === "missing" ? "保护单缺失" : "同步中";
+    const liq = x.liquidation_price ? fx(x.liquidation_price) : (x.position_side ? "远离" : "—");
+    const last = x.last_order_action ? `${x.last_order_action}${x.last_order_id ? " · " + x.last_order_id : ""}` : "等待策略信号";
+    const err = x.last_error ? `<div class="reason" style="color:#fb7185">${esc(x.last_error)}</div>` : "";
+    host.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">BINANCE TESTNET · 模拟盘执行</span>${badge}</div>
+      <div class="kv"><div><span>信号 K 线</span><b>${esc(x.signal_source === "binance_spot" ? "币安现货" : "币安合约")}</b></div>
+      <div><span>币安合约</span><b>${esc(x.symbol || "—")}</b></div>
+      <div><span>USDT 权益</span><b>${equity}</b></div>
+      <div><span>币安持仓</span><b>${esc(pos)}</b></div>
+      <div><span>单次规模</span><b>${esc(size)}</b></div>
+      <div><span>保证金模式</span><b>${esc(marginType)}</b></div>
+      <div><span>保护单</span><b>${esc(prot)}</b></div>
+      <div><span>强平价</span><b>${esc(liq)}</b></div>
+      <div><span>最近同步</span><b class="small">${esc(last)}</b></div></div>
+      <div class="muted small">K线和交易信号来自币安公开行情；每次策略信号按单笔 ${esc(x.margin_usdt)} USDT 保证金（${esc(x.leverage)}x 后名义约 ${esc(x.order_notional_usdt)} USDT）在币安合约测试网挂入场单等待成交，成交后挂止损/止盈保护单；不设总金额上限，仅受账户可用余额约束。5x 下会校验强平价必须晚于策略止损。</div>${err}</div>`;
   }
 
   /* ---------------- AI 实时分析（SSE 流式 + 打字机） ---------------- */
@@ -1078,6 +1119,127 @@
     else if (d.action === "tp1_partial" && d.exit) t += ` @${fx(d.exit)}`;
     if (d.reason) t += ` · ${d.reason}`;
     $("summaryText").textContent = t;
+  }
+
+  /* ---------------- 币安虚拟盘收益 ---------------- */
+  const PNL_INCOME_LABEL = {
+    TRANSFER: "转入/转出", INTERNAL_TRANSFER: "内部划转",
+    CROSS_COLLATERAL_TRANSFER: "跨保证金划转",
+    REALIZED_PNL: "已实现盈亏", COMMISSION: "手续费",
+    FUNDING_FEE: "资金费", INSURANCE_CLEAR: "强制平仓清算",
+    OPTIONS_PREMIUM_FEE: "期权权利金", OPTIONS_SETTLE_PROFIT: "期权结算",
+    COMMISSION_REBATE: "手续费返佣", REFERRAL_KICKBACK: "推荐返佣",
+  };
+  let pnlRequestId = 0;
+  const pnlSigned = (v, digits = 4) => {
+    if (v === null || v === undefined || !isFinite(Number(v))) return "—";
+    const n = Number(v);
+    return `${n > 0 ? "+" : n < 0 ? "-" : ""}${Math.abs(n).toFixed(digits)}`;
+  };
+  const pnlMoney = (v, digits = 2) => {
+    if (v === null || v === undefined || !isFinite(Number(v))) return "—";
+    return Number(v).toLocaleString("en-US", {
+      minimumFractionDigits: digits, maximumFractionDigits: digits,
+    });
+  };
+  const pnlTime = ms => {
+    if (!ms) return "—";
+    const d = new Date(Number(ms));
+    if (Number.isNaN(d.getTime())) return "—";
+    const p = n => String(n).padStart(2, "0");
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const pnlClass = v => Number(v) > 0 ? "pos" : Number(v) < 0 ? "neg" : "";
+
+  function renderPnl(d) {
+    const box = $("tab-pnl");
+    if (!box) return;
+    if (!d || d.ok === false) {
+      box.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">BINANCE TESTNET · 累计收益</span></div>
+        <div class="reason" style="color:#fb7185">${esc((d && d.error) || "暂时无法读取币安虚拟盘收益")}</div>
+        <div class="set-row" style="justify-content:flex-end"><button class="icon-btn" id="refreshPnl">重试</button></div></div>`;
+      const btn = $("refreshPnl");
+      if (btn) btn.onclick = () => loadPnl(true);
+      return;
+    }
+    const cumulative = Number(d.cumulative_pnl || 0);
+    const returnPct = d.return_pct === null || d.return_pct === undefined
+      ? "—" : `${pnlSigned(d.return_pct, 4)}%`;
+    const stale = d.stale ? `<span class="badge b-sell">缓存数据</span>` : "";
+    const rows = (d.recent_income || []).map(row => {
+      const amount = Number(row.income || 0);
+      const label = PNL_INCOME_LABEL[row.income_type] || row.income_type || "其他";
+      const note = row.symbol || row.info || "账户";
+      return `<tr>
+        <td>${pnlTime(row.time)}</td>
+        <td title="${esc(row.info || "")}">${esc(label)}</td>
+        <td title="${esc(note)}">${esc(note)}</td>
+        <td class="num ${pnlClass(amount)}">${pnlSigned(amount, 6)}</td></tr>`;
+    }).join("") || `<tr><td colspan="4" class="muted">暂无资金流水</td></tr>`;
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-h"><span class="card-t">BINANCE TESTNET · 累计收益</span>
+          <span class="muted small">${stale}模拟盘</span></div>
+        <div class="pnl-value ${pnlClass(cumulative)}">${pnlSigned(cumulative, 4)}<span class="pnl-unit">USDT</span></div>
+        <div class="pnl-sub">
+          <span class="badge ${cumulative > 0 ? "b-buy" : cumulative < 0 ? "b-sell" : "b-hold"}">收益率 ${returnPct}</span>
+          <span class="muted small">更新于 ${pnlTime(d.updated_at)}</span>
+          <button class="icon-btn pnl-refresh" id="refreshPnl">刷新</button>
+        </div>
+        <div class="pnl-grid">
+          <div class="pnl-stat"><span>账户权益</span><b>${pnlMoney(d.equity)} USDT</b></div>
+          <div class="pnl-stat"><span>钱包余额</span><b>${pnlMoney(d.wallet_balance)} USDT</b></div>
+          <div class="pnl-stat"><span>可用余额</span><b>${pnlMoney(d.available)} USDT</b></div>
+          <div class="pnl-stat"><span>净转入</span><b>${pnlMoney(d.net_deposits)} USDT</b></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="card-t">PNL · 收益构成</span>
+          <span class="muted small">${esc(d.symbol || "")}</span></div>
+        <div class="pnl-grid">
+          <div class="pnl-stat"><span>已实现盈亏</span><b class="${pnlClass(d.realized_pnl)}">${pnlSigned(d.realized_pnl, 4)}</b></div>
+          <div class="pnl-stat"><span>当前浮动盈亏</span><b class="${pnlClass(d.unrealized_pnl)}">${pnlSigned(d.unrealized_pnl, 4)}</b></div>
+          <div class="pnl-stat"><span>手续费</span><b class="${pnlClass(d.commission)}">${pnlSigned(d.commission, 4)}</b></div>
+          <div class="pnl-stat"><span>资金费</span><b class="${pnlClass(d.funding_fee)}">${pnlSigned(d.funding_fee, 4)}</b></div>
+          <div class="pnl-stat"><span>其他账户收支</span><b class="${pnlClass(d.other_income)}">${pnlSigned(d.other_income, 4)}</b></div>
+          <div class="pnl-stat"><span>已实现净收入</span><b class="${pnlClass(d.trading_income)}">${pnlSigned(d.trading_income, 4)}</b></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="card-t">FLOW · 最近资金流水</span>
+          <span class="muted small">${esc(d.income_count || 0)} 条</span></div>
+        <table class="pnl-flow">
+          <thead><tr><th>时间</th><th>类型</th><th>合约/备注</th><th class="num">金额</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <div class="card"><div class="set-hint">${esc(d.note || "")}</div></div>`;
+    const btn = $("refreshPnl");
+    if (btn) btn.onclick = () => loadPnl(true);
+  }
+
+  async function loadPnl(force = false) {
+    const box = $("tab-pnl");
+    if (!box) return;
+    const id = ++pnlRequestId;
+    if (!box.dataset.loaded) {
+      box.dataset.loaded = "1";
+      box.innerHTML = `<div class="card"><div class="empty">正在读取币安虚拟盘累计收益…</div></div>`;
+    }
+    try {
+      const response = await fetch(`/api/binance-pnl${force ? "?force=1" : ""}`, { cache: "no-store" });
+      if (!response.ok) throw new Error("收益接口请求失败");
+      const data = await response.json();
+      if (id !== pnlRequestId || !box.isConnected) return;
+      renderPnl(data);
+    } catch {
+      if (id !== pnlRequestId || !box.isConnected) return;
+      box.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">BINANCE TESTNET · 累计收益</span></div>
+        <div class="reason" style="color:#fb7185">读取币安虚拟盘收益失败，请检查服务器网络或 API 配置。</div>
+        <div class="set-row" style="justify-content:flex-end"><button class="icon-btn" id="refreshPnl">重试</button></div></div>`;
+      const btn = $("refreshPnl");
+      if (btn) btn.onclick = () => loadPnl(true);
+    }
   }
 
   /* ---------------- 设置页 ---------------- */
@@ -1459,6 +1621,7 @@
     $("tabThumb").style.transform = `translateX(${tabs.indexOf(b) * 100}%)`;
     document.querySelectorAll(".tab-page").forEach(x => x.classList.toggle("active", x.id === "tab-" + b.dataset.tab));
     if (b.dataset.tab === "settings") loadSettings();
+    if (b.dataset.tab === "pnl") loadPnl(true);
   });
   // 顶栏下拉与设置页同步
   async function reloadIfSettings() { if ($("tab-settings").classList.contains("active")) loadSettings(); }
@@ -1479,4 +1642,7 @@
   setInterval(loadState, 1000);
   setInterval(loadBars, 2500);
   setInterval(loadHeat, 3000);
+  setInterval(() => {
+    if ($("tab-pnl") && $("tab-pnl").classList.contains("active")) loadPnl(false);
+  }, 5000);
 })();

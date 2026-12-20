@@ -21,26 +21,25 @@ class FeedUnavailable(FeedError):
     """连接失败、地区限制或上游服务不可用。"""
 
 
-_client = httpx.Client(timeout=15)
-
-
 def _get(path: str, params: dict):
     last = None
-    for attempt in range(3):
-        try:
-            r = _client.get(BASE + path, params=params)
-        except httpx.RequestError as e:
-            last = type(e).__name__
-        else:
-            if r.status_code == 200:
-                return r.json()
-            last = f"HTTP {r.status_code}: {r.text[:200]}"
-            if r.status_code in (403, 451):
-                raise FeedUnavailable(last)
-            if r.status_code < 500:
-                raise FeedError(last)
-        if attempt < 2:
-            time.sleep(1 + attempt)
+    timeout = httpx.Timeout(15.0, connect=5.0, pool=5.0)
+    with httpx.Client(timeout=timeout) as client:
+        for attempt in range(3):
+            try:
+                r = client.get(BASE + path, params=params)
+            except httpx.RequestError as e:
+                last = type(e).__name__
+            else:
+                if r.status_code == 200:
+                    return r.json()
+                last = f"HTTP {r.status_code}: {r.text[:200]}"
+                if r.status_code in (403, 451):
+                    raise FeedUnavailable(last)
+                if r.status_code < 500:
+                    raise FeedError(last)
+            if attempt < 2:
+                time.sleep(1 + attempt)
     raise FeedUnavailable(last)
 
 

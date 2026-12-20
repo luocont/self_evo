@@ -1,0 +1,2160 @@
+"""币安 USD-M 永续测试网执行桥。
+
+策略仍由项目内部引擎决策；本模块把本地状态变化同步到币安合约测试网：
+开仓、TP1 半仓减仓、最终平仓，并在交易所侧同步挂出止损/止盈保护单。
+仅允许测试网/Demo 域名，不会向真实盘下单。
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+import queue
+import threading
+import time
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
+from pathlib import Path
+from urllib.parse import urlencode, urlparse
+
+import httpx
+
+_LOG = logging.getLogger(__name__)
+DEFAULT_BASE = "https://testnet.binancefuture.com"
+DEMO_HOSTS = {"testnet.binancefuture.com", "demo.binance.com"}
+DEFAULT_CONFIG_FILE = Path(os.environ.get(
+    "BINANCE_CONFIG_FILE",
+    str(Path.home() / ".config" / "self-evolving-trader" / "binance.json"),
+))
+DEFAULT_STATE_FILE = Path(os.environ.get(
+    "BINANCE_STATE_FILE",
+    str(Path.home() / ".config" / "self-evolving-trader" / "binance_bridge_state.json"),
+))
+_TERMINAL = {"done", "failed", "skipped"}
+_REPLAYABLE = {"queued", "submitting", "retry", "submitted"}
+_ORDER_TERMINAL = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
+
+
+class BinanceApiError(RuntimeError):
+    def __init__(self, code: object, message: str, *, http_status: int = 0):
+        super().__init__(f"Binance {code}: {message}")
+        self.code = str(code)
+        self.message = message or "接口拒绝请求"
+        self.http_status = int(http_status or 0)
+
+    @property
+    def transient(self) -> bool:
+        return (
+            self.http_status in (429, 500, 502, 503, 504)
+            or self.code in {"-1000", "-1001", "-1003", "-1006", "-1007", "-1021"}
+        )
+
+
+class BinanceBridgeError(RuntimeError):
+    pass
+
+
+def _safe_error(exc: BaseException) -> str:
+    if isinstance(exc, BinanceApiError):
+        text = f"币安模拟盘 {exc.code}: {exc.message}"
+    elif isinstance(exc, httpx.TimeoutException):
+        text = "币安模拟盘请求超时"
+    elif isinstance(exc, httpx.HTTPError):
+        text = f"币安模拟盘网络错误（{type(exc).__name__}）"
+    else:
+        text = str(exc) or type(exc).__name__
+    return text.replace("\n", " ")[:400]
+
+
+def _validate_demo_base(base: str) -> tuple[str, str]:
+    normalized = str(base or DEFAULT_BASE).strip().rstrip("/")
+    parsed = urlparse(normalized)
+    if parsed.scheme != "https" or parsed.hostname not in DEMO_HOSTS:
+        return normalized, "仅允许币安测试网或 Demo 地址，拒绝连接真实盘"
+    return normalized, ""
+
+
+def load_config(path: Path | None = None) -> dict:
+    path = Path(path or DEFAULT_CONFIG_FILE)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    api_key = os.environ.get("BINANCE_API_KEY") or raw.get("api_key") or raw.get("apiKey") or ""
+    secret_key = (
+        os.environ.get("BINANCE_SECRET_KEY")
+        or raw.get("secret_key")
+        or raw.get("secretKey")
+        or ""
+    )
+    try:
+        margin = float(raw.get("margin_usdt", 10.0))
+    except (TypeError, ValueError):
+        margin = 10.0
+    if not math.isfinite(margin) or margin <= 0:
+        margin = 10.0
+    margin = min(max(margin, 1.0), 10000.0)
+    try:
+        leverage = int(raw.get("leverage", 5))
+    except (TypeError, ValueError):
+        leverage = 5
+    leverage = min(max(leverage, 1), 125)
+    base, base_error = _validate_demo_base(raw.get("base") or DEFAULT_BASE)
+    symbol = str(raw.get("symbol") or "SOLUSDT").strip().upper()
+    return {
+        "api_key": str(api_key).strip(),
+        "secret_key": str(secret_key).strip(),
+        "enabled": raw.get("enabled", True) is not False,
+        "demo": True,
+        "testnet": True,
+        "margin_usdt": margin,
+        "leverage": leverage,
+        "symbol": symbol,
+        "base": base,
+        "base_error": base_error,
+        "config_path": str(path),
+    }
+
+
+def _decimal(value: object, default: str = "0") -> Decimal:
+    try:
+        number = Decimal(str(value if value not in (None, "") else default))
+    except (InvalidOperation, TypeError, ValueError):
+        return Decimal(default)
+    return number if number.is_finite() else Decimal(default)
+
+
+def _floor_step(amount: Decimal, step: Decimal) -> Decimal:
+    if amount <= 0 or step <= 0:
+        return Decimal("0")
+    return (amount / step).to_integral_value(rounding=ROUND_FLOOR) * step
+
+
+def _fmt_qty(size: Decimal, step: Decimal) -> str:
+    if size <= 0:
+        return "0"
+    decimals = max(0, -step.as_tuple().exponent)
+    text = format(size, f".{decimals}f").rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _fmt_price(value: object, tick: Decimal) -> str:
+    price = _decimal(value, "0")
+    if tick <= 0:
+        return format(price, "f")
+    aligned = (price / tick).to_integral_value(rounding=ROUND_HALF_UP) * tick
+    decimals = max(0, -tick.as_tuple().exponent)
+    return format(aligned, f".{decimals}f")
+
+
+def _order_ref(row: dict | None) -> str:
+    if not isinstance(row, dict):
+        return ""
+    return str(row.get("algoId") or row.get("orderId") or "")
+
+
+class BinanceClient:
+    def __init__(self, config: dict, *, transport: httpx.BaseTransport | None = None):
+        self.config = config
+        self.base = str(config.get("base") or DEFAULT_BASE).rstrip("/")
+        self._http = httpx.Client(
+            timeout=httpx.Timeout(12.0, connect=5.0, pool=5.0),
+            trust_env=False,
+            transport=transport,
+        )
+        self._time_offset_ms = 0
+        self._exchange_symbols: dict[str, dict] | None = None
+        self._dual_mode: tuple[float, bool] | None = None
+        self._leverage_cache: dict[str, tuple[float, int]] = {}
+        self.last_margin_type: str | None = None
+
+    def _headers(self, *, private: bool) -> dict:
+        headers = {"Accept": "application/json"}
+        if private:
+            headers["X-MBX-APIKEY"] = self.config["api_key"]
+        return headers
+
+    def _server_time_ms(self) -> int:
+        payload = self._raw_request("GET", "/fapi/v1/time", {}, private=False, retry_time=False)
+        server_time = int(payload.get("serverTime") or 0)
+        if server_time <= 0:
+            raise BinanceBridgeError("币安模拟盘未返回服务器时间")
+        self._time_offset_ms = server_time - int(time.time() * 1000)
+        return server_time
+
+    def _raw_request(self, method: str, path: str, params: dict, *, private: bool,
+                     retry_time: bool = True) -> dict | list:
+        method = method.upper()
+        query_params = dict(params or {})
+        if private:
+            query_params.setdefault("recvWindow", 5000)
+            query_params["timestamp"] = int(time.time() * 1000) + self._time_offset_ms
+            query = urlencode(query_params)
+            signature = hmac.new(
+                self.config["secret_key"].encode("utf-8"),
+                query.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            request_path = f"{path}?{query}&signature={signature}"
+        else:
+            query = urlencode(query_params)
+            request_path = f"{path}?{query}" if query else path
+        try:
+            response = self._http.request(
+                method,
+                self.base + request_path,
+                headers=self._headers(private=private),
+            )
+        except httpx.HTTPError:
+            raise
+        try:
+            payload = response.json()
+        except ValueError:
+            raise BinanceApiError(
+                "invalid_json", "响应不是 JSON", http_status=response.status_code
+            ) from None
+        if response.status_code != 200:
+            code = payload.get("code", response.status_code) if isinstance(payload, dict) else response.status_code
+            message = payload.get("msg") if isinstance(payload, dict) else ""
+            if str(code) == "-1021" and retry_time:
+                self._server_time_ms()
+                return self._raw_request(method, path, params, private=private, retry_time=False)
+            raise BinanceApiError(
+                code,
+                str(message or f"HTTP {response.status_code}"),
+                http_status=response.status_code,
+            )
+        if isinstance(payload, dict):
+            code = payload.get("code")
+            if code not in (None, 0, "0", 200, "200", "000000") and "msg" in payload:
+                raise BinanceApiError(
+                    code, str(payload.get("msg") or "接口拒绝请求"),
+                    http_status=response.status_code,
+                )
+        return payload
+
+    def public_get(self, path: str, params: dict | None = None) -> dict | list:
+        return self._raw_request("GET", path, params or {}, private=False)
+
+    def private_get(self, path: str, params: dict | None = None) -> dict | list:
+        return self._raw_request("GET", path, params or {}, private=True)
+
+    def private_post(self, path: str, params: dict | None = None) -> dict | list:
+        return self._raw_request("POST", path, params or {}, private=True)
+
+    def private_delete(self, path: str, params: dict | None = None) -> dict | list:
+        return self._raw_request("DELETE", path, params or {}, private=True)
+
+    def instrument(self, symbol: str) -> dict:
+        symbol = symbol.strip().upper()
+        if self._exchange_symbols is None:
+            payload = self.public_get("/fapi/v1/exchangeInfo")
+            rows = payload.get("symbols") if isinstance(payload, dict) else None
+            if not isinstance(rows, list):
+                raise BinanceBridgeError("币安模拟盘未返回合约列表")
+            self._exchange_symbols = {
+                str(row.get("symbol") or "").upper(): row
+                for row in rows if isinstance(row, dict)
+            }
+        row = self._exchange_symbols.get(symbol)
+        if row is None:
+            raise BinanceBridgeError(f"币安模拟盘未找到合约 {symbol}")
+        if str(row.get("status") or "").upper() != "TRADING":
+            raise BinanceBridgeError(f"币安模拟盘合约 {symbol} 当前不可交易")
+        filters = row.get("filters") or []
+        by_type = {
+            str(item.get("filterType") or ""): item
+            for item in filters if isinstance(item, dict)
+        }
+        lot = by_type.get("LOT_SIZE") or {}
+        market_lot = by_type.get("MARKET_LOT_SIZE") or {}
+        min_notional = by_type.get("MIN_NOTIONAL") or {}
+        price_filter = by_type.get("PRICE_FILTER") or {}
+        step = _decimal(market_lot.get("stepSize") or lot.get("stepSize"), "0.01")
+        min_qty = max(
+            _decimal(lot.get("minQty"), "0.01"),
+            _decimal(market_lot.get("minQty"), "0.01"),
+        )
+        max_qty = min(
+            _decimal(lot.get("maxQty"), "1000000"),
+            _decimal(market_lot.get("maxQty"), "1000000"),
+        )
+        return {
+            "symbol": symbol,
+            "step_size": step,
+            "min_qty": min_qty,
+            "max_qty": max_qty,
+            "min_notional": _decimal(min_notional.get("notional"), "5"),
+            "tick_size": _decimal(price_filter.get("tickSize"), "0.01"),
+            "quantity_precision": int(row.get("quantityPrecision") or 0),
+            "price_precision": int(row.get("pricePrecision") or 0),
+        }
+
+    def price(self, symbol: str) -> float:
+        symbol = symbol.strip().upper()
+        payload = self.public_get("/fapi/v1/ticker/price", {"symbol": symbol})
+        if not isinstance(payload, dict):
+            raise BinanceBridgeError("币安模拟盘未返回行情")
+        value = float(payload.get("price") or 0)
+        if not math.isfinite(value) or value <= 0:
+            raise BinanceBridgeError(f"币安模拟盘 {symbol} 最新价无效")
+        return value
+
+    def account(self) -> dict:
+        payload = self.private_get("/fapi/v2/account")
+        if not isinstance(payload, dict):
+            raise BinanceBridgeError("币安模拟盘未返回账户信息")
+        def number(value, default=0.0):
+            try:
+                parsed = float(value)
+                return parsed if math.isfinite(parsed) else default
+            except (TypeError, ValueError):
+                return default
+        assets = payload.get("assets") or []
+        usdt = next(
+            (row for row in assets if isinstance(row, dict)
+             and str(row.get("asset") or "").upper() == "USDT"),
+            {},
+        )
+        return {
+            "total_eq": number(payload.get("totalMarginBalance") or payload.get("totalWalletBalance")),
+            "usdt_eq": number(usdt.get("marginBalance") or payload.get("totalMarginBalance")),
+            "usdt_avail": number(payload.get("availableBalance") or usdt.get("availableBalance")),
+            "usdt_wallet": number(usdt.get("walletBalance") or payload.get("totalWalletBalance")),
+            "upl": number(payload.get("totalUnrealizedProfit")),
+        }
+
+    def income_history(self, *, start_time_ms: int = 0,
+                       limit: int = 1000) -> list[dict]:
+        cursor = max(0, int(start_time_ms or 0))
+        rows: list[dict] = []
+        seen: set[tuple] = set()
+        for _ in range(100):
+            payload = self.private_get("/fapi/v1/income", {
+                "startTime": cursor,
+                "limit": max(1, min(int(limit), 1000)),
+            })
+            if not isinstance(payload, list) or not payload:
+                break
+            added = 0
+            max_time = cursor
+            for row in payload:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    timestamp = int(row.get("time") or 0)
+                except (TypeError, ValueError):
+                    timestamp = 0
+                signature = (
+                    timestamp,
+                    str(row.get("incomeType") or ""),
+                    str(row.get("tranId") or ""),
+                    str(row.get("tradeId") or ""),
+                    str(row.get("income") or ""),
+                    str(row.get("asset") or ""),
+                    str(row.get("symbol") or ""),
+                )
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                rows.append(row)
+                added += 1
+                max_time = max(max_time, timestamp)
+            if len(payload) < limit or added == 0:
+                break
+            next_cursor = max_time + 1
+            if next_cursor <= cursor:
+                break
+            cursor = next_cursor
+        rows.sort(key=lambda row: int(row.get("time") or 0))
+        return rows
+
+    def is_hedge_mode(self) -> bool:
+        now = time.monotonic()
+        if self._dual_mode and now - self._dual_mode[0] < 60:
+            return self._dual_mode[1]
+        payload = self.private_get("/fapi/v1/positionSide/dual")
+        dual = bool(payload.get("dualSidePosition")) if isinstance(payload, dict) else False
+        self._dual_mode = (now, dual)
+        return dual
+
+    def position_snapshot(self, symbol: str) -> tuple[dict | None, float | None]:
+        symbol = symbol.strip().upper()
+        payload = self.private_get("/fapi/v2/positionRisk", {"symbol": symbol})
+        if not isinstance(payload, list):
+            raise BinanceBridgeError("币安模拟盘未返回持仓信息")
+        signed = Decimal("0")
+        weighted_entry = Decimal("0")
+        upl = 0.0
+        leverage = None
+        pos_side = ""
+        liquidation_price = None
+        margin_type = None
+        for row in payload:
+            if not isinstance(row, dict):
+                continue
+            if row.get("marginType"):
+                margin_type = str(row.get("marginType")).lower()
+            try:
+                leverage = float(row.get("leverage")) if row.get("leverage") is not None else leverage
+            except (TypeError, ValueError):
+                pass
+            raw_amt = _decimal(row.get("positionAmt"), "0")
+            row_side = str(row.get("positionSide") or "BOTH").upper()
+            if raw_amt == 0:
+                continue
+            amount = abs(raw_amt)
+            if row_side == "SHORT":
+                signed -= amount
+            elif row_side == "LONG":
+                signed += amount
+            else:
+                signed += raw_amt
+            weighted_entry += _decimal(row.get("entryPrice"), "0") * amount
+            try:
+                upl += float(row.get("unRealizedProfit") or 0)
+            except (TypeError, ValueError):
+                pass
+            pos_side = row_side
+            try:
+                liq = float(row.get("liquidationPrice") or 0)
+                if math.isfinite(liq) and liq > 0:
+                    liquidation_price = liq
+            except (TypeError, ValueError):
+                pass
+        self.last_margin_type = margin_type
+        if signed == 0:
+            return None, leverage
+        quantity = abs(signed)
+        side = "buy" if signed > 0 else "sell"
+        return {
+            "side": side,
+            "quantity": quantity,
+            "avg_px": float(weighted_entry / quantity) if quantity else 0.0,
+            "upl": upl,
+            "position_side": pos_side or "BOTH",
+            "leverage": leverage,
+            "liquidation_price": liquidation_price,
+            "margin_type": margin_type,
+        }, leverage
+
+    def position(self, symbol: str) -> dict | None:
+        position, _ = self.position_snapshot(symbol)
+        return position
+
+    def set_leverage(self, symbol: str, leverage: int) -> int:
+        symbol = symbol.strip().upper()
+        payload = self.private_post("/fapi/v1/leverage", {
+            "symbol": symbol,
+            "leverage": int(leverage),
+        })
+        if not isinstance(payload, dict) or "leverage" not in payload:
+            raise BinanceBridgeError("币安模拟盘未返回杠杆设置结果")
+        actual = int(payload["leverage"])
+        if actual != int(leverage):
+            raise BinanceBridgeError(f"币安模拟盘杠杆设置为 {actual}x，不是目标 {leverage}x")
+        self._leverage_cache[symbol] = (time.monotonic(), actual)
+        return actual
+
+    def ensure_leverage(self, symbol: str, leverage: int) -> int:
+        # 杠杆可能在测试网网页端被手工修改，开仓前始终重新写入并核对。
+        return self.set_leverage(symbol, leverage)
+
+    def set_cross_margin(self, symbol: str) -> str:
+        symbol = symbol.strip().upper()
+        try:
+            self.private_post("/fapi/v1/marginType", {
+                "symbol": symbol,
+                "marginType": "CROSSED",
+            })
+        except BinanceApiError as exc:
+            if exc.code != "-4046" and "no need to change margin type" not in exc.message.lower():
+                raise
+        self.last_margin_type = "cross"
+        return "cross"
+
+    def open_orders(self, symbol: str) -> list:
+        payload = self.private_get("/fapi/v1/openOrders", {"symbol": symbol.strip().upper()})
+        return payload if isinstance(payload, list) else []
+
+    def open_algo_orders(self, symbol: str) -> list:
+        payload = self.private_get("/fapi/v1/openAlgoOrders", {
+            "symbol": symbol.strip().upper(),
+        })
+        return payload if isinstance(payload, list) else []
+
+    def bridge_orders(self, symbol: str) -> list[dict]:
+        rows = []
+        for row in self.open_orders(symbol):
+            if not isinstance(row, dict):
+                continue
+            clid = str(row.get("clientOrderId") or "")
+            if clid.startswith("bnt"):
+                item = dict(row)
+                item["_algo"] = False
+                rows.append(item)
+        for row in self.open_algo_orders(symbol):
+            if not isinstance(row, dict):
+                continue
+            clid = str(row.get("clientAlgoId") or row.get("clientOrderId") or "")
+            if clid.startswith("bnt"):
+                item = dict(row)
+                item["clientOrderId"] = clid
+                item["orderId"] = _order_ref(row)
+                item["status"] = str(row.get("algoStatus") or row.get("status") or "")
+                item["_algo"] = True
+                rows.append(item)
+        return rows
+
+    def place_market_order(self, symbol: str, side: str, quantity: str, clid: str, *,
+                           reduce_only: bool = False, position_side: str | None = None) -> dict:
+        params = {
+            "symbol": symbol.strip().upper(),
+            "side": side.upper(),
+            "type": "MARKET",
+            "quantity": quantity,
+            "newClientOrderId": clid,
+        }
+        if position_side and position_side.upper() != "BOTH":
+            params["positionSide"] = position_side.upper()
+        elif reduce_only:
+            params["reduceOnly"] = "true"
+        payload = self.private_post("/fapi/v1/order", params)
+        if not isinstance(payload, dict) or not payload.get("orderId"):
+            raise BinanceBridgeError("币安模拟盘下单接口没有返回 orderId")
+        return payload
+
+    def place_entry_order(self, symbol: str, side: str, quantity: str, price: str,
+                          kind: str, clid: str,
+                          position_side: str | None = None) -> dict:
+        symbol = symbol.strip().upper()
+        params = {
+            "symbol": symbol,
+            "side": side.upper(),
+            "quantity": quantity,
+            "newClientOrderId": clid,
+        }
+        if position_side and position_side.upper() != "BOTH":
+            params["positionSide"] = position_side.upper()
+        normalized_kind = str(kind or "").lower()
+        if normalized_kind == "limit":
+            params.update({
+                "type": "LIMIT",
+                "timeInForce": "GTC",
+                "price": price,
+            })
+        elif normalized_kind == "stop":
+            params.update({
+                "type": "STOP_MARKET",
+                "stopPrice": price,
+                "workingType": "CONTRACT_PRICE",
+            })
+        else:
+            raise BinanceBridgeError(f"不支持的入场挂单类型：{kind}")
+        payload = self.private_post("/fapi/v1/order", params)
+        if not isinstance(payload, dict) or not payload.get("orderId"):
+            raise BinanceBridgeError("币安模拟盘入场挂单接口没有返回 orderId")
+        return payload
+
+    def _place_conditional(self, order_type: str, symbol: str, side: str, stop_price: str,
+                           clid: str, *, close_position: bool, quantity: str | None = None,
+                           reduce_only: bool = False, position_side: str | None = None) -> dict:
+        params = {
+            "algoType": "CONDITIONAL",
+            "symbol": symbol.strip().upper(),
+            "side": side.upper(),
+            "type": order_type,
+            "triggerPrice": stop_price,
+            "workingType": "CONTRACT_PRICE",
+            "clientAlgoId": clid,
+        }
+        if close_position:
+            params["closePosition"] = "true"
+        else:
+            if not quantity:
+                raise ValueError("非 closePosition 条件单必须提供 quantity")
+            params["quantity"] = quantity
+            if reduce_only:
+                params["reduceOnly"] = "true"
+        if position_side and position_side.upper() != "BOTH":
+            params["positionSide"] = position_side.upper()
+        payload = self.private_post("/fapi/v1/algoOrder", params)
+        if not isinstance(payload, dict) or not _order_ref(payload):
+            raise BinanceBridgeError("币安模拟盘条件单接口没有返回 algoId")
+        return payload
+
+    def place_stop_market(self, symbol: str, side: str, stop_price: str, clid: str, *,
+                          close_position: bool = True, quantity: str | None = None,
+                          reduce_only: bool = False,
+                          position_side: str | None = None) -> dict:
+        return self._place_conditional(
+            "STOP_MARKET", symbol, side, stop_price, clid,
+            close_position=close_position, quantity=quantity,
+            reduce_only=reduce_only, position_side=position_side,
+        )
+
+    def place_take_profit_market(self, symbol: str, side: str, stop_price: str, clid: str, *,
+                                 close_position: bool = False, quantity: str | None = None,
+                                 reduce_only: bool = True,
+                                 position_side: str | None = None) -> dict:
+        return self._place_conditional(
+            "TAKE_PROFIT_MARKET", symbol, side, stop_price, clid,
+            close_position=close_position, quantity=quantity,
+            reduce_only=reduce_only, position_side=position_side,
+        )
+
+    def cancel_order(self, symbol: str, *, order_id: str = "", clid: str = "") -> dict | None:
+        params = {"symbol": symbol.strip().upper()}
+        if order_id:
+            params["orderId"] = order_id
+        elif clid:
+            params["origClientOrderId"] = clid
+        else:
+            raise ValueError("需要 orderId 或 clid")
+        try:
+            payload = self.private_delete("/fapi/v1/order", params)
+        except BinanceApiError as exc:
+            if exc.code in {"-2011", "-2013"} or "unknown order" in exc.message.lower():
+                return None
+            raise
+        return payload if isinstance(payload, dict) else None
+
+    def cancel_algo_order(self, *, algo_id: str = "", clid: str = "") -> dict | None:
+        params = {}
+        if algo_id:
+            params["algoId"] = str(algo_id)
+        elif clid:
+            params["clientAlgoId"] = clid
+        else:
+            raise ValueError("需要 algoId 或 clientAlgoId")
+        try:
+            payload = self.private_delete("/fapi/v1/algoOrder", params)
+        except BinanceApiError as exc:
+            if exc.code in {"-2011", "-2013"} or "unknown order" in exc.message.lower():
+                return None
+            raise
+        return payload if isinstance(payload, dict) else None
+
+    def cancel_bridge_orders(self, symbol: str, *, keep_order_ids=None,
+                             prefixes: tuple[str, ...] | None = None) -> list[str]:
+        keep = {str(item) for item in (keep_order_ids or ()) if str(item)}
+        canceled = []
+        for row in self.bridge_orders(symbol):
+            clid = str(row.get("clientOrderId") or "")
+            if prefixes is not None and not clid.startswith(prefixes):
+                continue
+            order_id = str(row.get("orderId") or "")
+            if not order_id:
+                continue
+            if order_id in keep:
+                continue
+            if row.get("_algo"):
+                self.cancel_algo_order(algo_id=order_id, clid=clid)
+            else:
+                self.cancel_order(symbol, order_id=order_id)
+            canceled.append(order_id)
+        return canceled
+
+    def get_order(self, symbol: str, *, order_id: str = "", clid: str = "") -> dict | None:
+        params = {"symbol": symbol.strip().upper()}
+        if order_id:
+            params["orderId"] = order_id
+        elif clid:
+            params["origClientOrderId"] = clid
+        else:
+            raise ValueError("需要 orderId 或 clid")
+        try:
+            payload = self.private_get("/fapi/v1/order", params)
+        except BinanceApiError as exc:
+            if exc.code in {"-2011", "-2013"} or "does not exist" in exc.message.lower():
+                return None
+            raise
+        return payload if isinstance(payload, dict) else None
+
+    def get_algo_order(self, symbol: str, *, algo_id: str = "", clid: str = "") -> dict | None:
+        params = {}
+        if algo_id:
+            params["algoId"] = str(algo_id)
+        elif clid:
+            params["clientAlgoId"] = clid
+        else:
+            raise ValueError("需要 algoId 或 clientAlgoId")
+        try:
+            payload = self.private_get("/fapi/v1/algoOrder", params)
+        except BinanceApiError as exc:
+            if exc.code in {"-2011", "-2013"} or "does not exist" in exc.message.lower():
+                return None
+            raise
+        return payload if isinstance(payload, dict) else None
+
+    def await_order(self, symbol: str, *, order_id: str = "", clid: str = "",
+                    timeout: float = 10.0) -> dict:
+        deadline = time.monotonic() + timeout
+        last: dict | None = None
+        while True:
+            last = self.get_order(symbol, order_id=order_id, clid=clid)
+            if last is not None:
+                status = str(last.get("status") or "").upper()
+                if status == "FILLED":
+                    return last
+                if status in _ORDER_TERMINAL:
+                    raise BinanceBridgeError(f"币安模拟盘订单未完全成交（status={status}）")
+            if time.monotonic() >= deadline:
+                if last is None:
+                    raise BinanceBridgeError("币安模拟盘订单查询超时")
+                status = str(last.get("status") or "unknown").upper()
+                raise BinanceApiError("-1007", f"订单尚未完全成交（status={status}）", http_status=504)
+            time.sleep(0.25)
+
+    def leverage_setting(self, symbol: str) -> float | None:
+        _, leverage = self.position_snapshot(symbol)
+        return leverage
+
+
+class BinanceExecutionBridge:
+    def __init__(self, *, config_file: Path | None = None, state_file: Path | None = None):
+        self.config_file = Path(config_file or DEFAULT_CONFIG_FILE)
+        self.state_file = Path(state_file or DEFAULT_STATE_FILE)
+        if state_file is None and config_file is not None:
+            self.state_file = self.config_file.with_name("binance_bridge_state.json")
+        self.config = load_config(self.config_file)
+        self.configured = bool(self.config.get("api_key") and self.config.get("secret_key"))
+        self.enabled = bool(self.configured and self.config.get("enabled", True))
+        self.config_error = ""
+        if not self.configured:
+            self.config_error = f"未配置币安模拟盘凭据：{self.config_file}"
+        elif self.config.get("base_error"):
+            self.configured = False
+            self.enabled = False
+            self.config_error = str(self.config.get("base_error"))
+        elif not self.enabled:
+            self.config_error = "币安模拟盘执行已在配置中关闭"
+        self._client = BinanceClient(self.config) if self.configured else None
+        self._lock = threading.RLock()
+        self._start_lock = threading.Lock()
+        self._queue: queue.Queue[dict] = queue.Queue()
+        self._worker: threading.Thread | None = None
+        self._started = False
+        self._pnl_lock = threading.Lock()
+        self._pnl_cache: dict | None = None
+        self._pnl_cache_ts = 0.0
+        self._market = self.config.get("symbol") or "SOLUSDT"
+        self._instruments: dict[str, dict] = {}
+        self._last_refresh_log = 0.0
+        self._state = self._load_state()
+        self._status = {
+            "enabled": self.enabled,
+            "configured": self.configured,
+            "connected": False,
+            "demo": True,
+            "testnet": True,
+            "symbol": self._market,
+            "account_equity": None,
+            "usdt_equity": None,
+            "usdt_available": None,
+            "position_side": "",
+            "position_contracts": 0.0,
+            "position_avg_px": None,
+            "position_upl": None,
+            "liquidation_price": None,
+            "margin_type": None,
+            "protection_state": "flat",
+            "protection_ok": True,
+            "entry_orders": 0,
+            "entry_order_id": "",
+            "entry_price": None,
+            "bridge_open_orders": 0,
+            "sl_order_id": "",
+            "tp1_order_id": "",
+            "tp2_order_id": "",
+            "leverage": self.config.get("leverage"),
+            "account_leverage": None,
+            "margin_usdt": self.config.get("margin_usdt"),
+            "order_notional_usdt": (
+                float(self.config.get("margin_usdt", 0))
+                * float(self.config.get("leverage", 1))
+            ),
+            "total_limit_usdt": None,
+            "last_order_id": "",
+            "last_order_action": "",
+            "last_sync_ts": None,
+            "last_refresh_ts": None,
+            "refresh_error": "",
+            "order_error": "",
+            "last_error": self.config_error,
+        }
+
+    def _load_state(self) -> dict:
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("events"), dict):
+                if not isinstance(data.get("episodes"), dict):
+                    data["episodes"] = {}
+                return data
+        except (OSError, ValueError):
+            pass
+        return {"version": 2, "events": {}, "episodes": {}}
+
+    def _save_state(self) -> None:
+        with self._lock:
+            self._state["version"] = 2
+            self._state["updated_at"] = time.time()
+            try:
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(self.state_file.parent, 0o700)
+                except OSError:
+                    pass
+                tmp = self.state_file.with_name(self.state_file.name + f".{time.time_ns()}.tmp")
+                tmp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, self.state_file)
+            except OSError as exc:
+                self._status["order_error"] = f"桥接状态保存失败：{type(exc).__name__}"
+
+    def _persist_event(self, event: dict) -> None:
+        with self._lock:
+            self._state["events"][event["key"]] = event
+            done = [
+                item for item in self._state["events"].values()
+                if item.get("status") in _TERMINAL
+            ]
+            if len(done) > 400:
+                done.sort(key=lambda item: item.get("finished_at") or item.get("created_at") or 0)
+                for old in done[:-300]:
+                    self._state["events"].pop(old.get("key"), None)
+            self._save_state()
+
+    def _ensure_worker(self) -> None:
+        if not self.enabled or self._started:
+            return
+        with self._start_lock:
+            if self._started:
+                return
+            self._started = True
+            with self._lock:
+                pending = [
+                    dict(event) for event in self._state["events"].values()
+                    if event.get("status") in _REPLAYABLE
+                ]
+            pending.sort(key=lambda item: item.get("created_at") or 0)
+            for event in pending:
+                self._queue.put(event)
+            self._worker = threading.Thread(
+                target=self._worker_loop, name="binance-execution-bridge", daemon=True
+            )
+            self._worker.start()
+
+    def set_market(self, symbol: str) -> None:
+        normalized = str(symbol or self._market).strip().upper()
+        with self._lock:
+            self._market = normalized
+            self._status["symbol"] = normalized
+        if self.enabled:
+            self._ensure_worker()
+
+    def status(self, symbol: str | None = None) -> dict:
+        if symbol:
+            self.set_market(symbol)
+        with self._lock:
+            pending = sum(
+                1 for event in self._state["events"].values()
+                if event.get("status") not in _TERMINAL
+            )
+            out = dict(self._status)
+        out["last_error"] = (
+            out.get("order_error") or out.get("refresh_error") or self.config_error or ""
+        )
+        out["events_pending"] = pending
+        out["queue_size"] = self._queue.qsize()
+        return out
+
+    def _build_pnl_summary(self) -> dict:
+        account = self._client.account()
+        rows = self._client.income_history()
+        transfer_types = {
+            "TRANSFER", "INTERNAL_TRANSFER", "CROSS_COLLATERAL_TRANSFER",
+            "COIN_SWAP_DEPOSIT", "COIN_SWAP_WITHDRAW", "AUTO_EXCHANGE",
+        }
+
+        def amount(row: dict) -> Decimal:
+            return _decimal(row.get("income"), "0")
+
+        def kind(row: dict) -> str:
+            return str(row.get("incomeType") or "").upper()
+
+        def is_transfer(row: dict) -> bool:
+            value = kind(row)
+            return "TRANSFER" in value or value in transfer_types
+
+        usdt_rows = [
+            row for row in rows
+            if str(row.get("asset") or "USDT").upper() == "USDT"
+        ]
+        transfers = [row for row in usdt_rows if is_transfer(row)]
+        trading_rows = [row for row in usdt_rows if not is_transfer(row)]
+        net_deposits = sum((amount(row) for row in transfers), Decimal("0"))
+        trading_income = sum((amount(row) for row in trading_rows), Decimal("0"))
+        realized_pnl = sum(
+            (amount(row) for row in trading_rows if kind(row) == "REALIZED_PNL"),
+            Decimal("0"),
+        )
+        commission = sum(
+            (amount(row) for row in trading_rows if kind(row) == "COMMISSION"),
+            Decimal("0"),
+        )
+        funding_fee = sum(
+            (amount(row) for row in trading_rows if kind(row) == "FUNDING_FEE"),
+            Decimal("0"),
+        )
+        other_income = trading_income - realized_pnl - commission - funding_fee
+        equity = _decimal(account.get("usdt_eq"), "0")
+        wallet = _decimal(account.get("usdt_wallet"), "0")
+        available = _decimal(account.get("usdt_avail"), "0")
+        unrealized = _decimal(account.get("upl"), "0")
+        if net_deposits != 0:
+            cumulative = equity - net_deposits
+        else:
+            cumulative = trading_income + unrealized
+        return_pct = (
+            float(cumulative / net_deposits * Decimal("100"))
+            if net_deposits > 0 else None
+        )
+        recent = []
+        for row in reversed(usdt_rows[-12:]):
+            recent.append({
+                "time": int(row.get("time") or 0),
+                "income_type": kind(row),
+                "income": float(amount(row)),
+                "asset": str(row.get("asset") or "USDT").upper(),
+                "symbol": str(row.get("symbol") or ""),
+                "info": str(row.get("info") or ""),
+            })
+        return {
+            "ok": True,
+            "demo": True,
+            "testnet": True,
+            "source": "binance_testnet",
+            "symbol": self._market,
+            "cumulative_pnl": float(cumulative),
+            "return_pct": return_pct,
+            "realized_pnl": float(realized_pnl),
+            "unrealized_pnl": float(unrealized),
+            "trading_income": float(trading_income),
+            "commission": float(commission),
+            "funding_fee": float(funding_fee),
+            "other_income": float(other_income),
+            "net_deposits": float(net_deposits),
+            "wallet_balance": float(wallet),
+            "equity": float(equity),
+            "available": float(available),
+            "income_count": len(usdt_rows),
+            "first_income_ts": int(usdt_rows[0].get("time") or 0) if usdt_rows else 0,
+            "last_income_ts": int(usdt_rows[-1].get("time") or 0) if usdt_rows else 0,
+            "recent_income": recent,
+            "updated_at": int(time.time() * 1000),
+            "stale": False,
+            "cached": False,
+            "note": (
+                "累计收益按币安模拟盘账户权益减净转入计算，"
+                "包含已实现盈亏、手续费、资金费和当前浮动盈亏。"
+            ),
+        }
+
+    def pnl_summary(self, *, force: bool = False, max_age: float = 10.0) -> dict:
+        if self._client is None or not self.configured:
+            return {
+                "ok": False, "demo": True, "testnet": True,
+                "error": self.config_error or "币安模拟盘未配置",
+            }
+        with self._pnl_lock:
+            now = time.monotonic()
+            if (not force and self._pnl_cache is not None
+                    and now - self._pnl_cache_ts < max_age):
+                cached = dict(self._pnl_cache)
+                cached["cached"] = True
+                return cached
+            try:
+                payload = self._build_pnl_summary()
+            except Exception as exc:
+                if self._pnl_cache is not None:
+                    stale = dict(self._pnl_cache)
+                    stale.update(stale=True, cached=True, error=_safe_error(exc))
+                    return stale
+                return {
+                    "ok": False, "demo": True, "testnet": True,
+                    "error": _safe_error(exc),
+                }
+            self._pnl_cache = payload
+            self._pnl_cache_ts = now
+            return dict(payload)
+
+    def enqueue(self, action: str, episode_id: str, *, side: str = "",
+                symbol: str | None = None, price: float | None = None,
+                entry: float | None = None, kind: str = "",
+                sl: float | None = None, tp1: float | None = None,
+                tp2: float | None = None, half_closed: bool = False) -> bool:
+        if action not in {"entry", "cancel_entry", "open", "half", "close", "protect"}:
+            raise ValueError("不支持的币安模拟盘同步动作")
+        if not self.enabled:
+            with self._lock:
+                self._status["order_error"] = self.config_error or "币安模拟盘执行未启用"
+            return False
+        market = str(symbol or self._market).strip().upper()
+        if action == "protect":
+            spec = (
+                f"{float(sl or 0):.10f}|{float(tp1 or 0):.10f}|"
+                f"{float(tp2 or 0):.10f}|{int(bool(half_closed))}"
+            )
+            digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:12]
+            key = f"{episode_id}:protect:{digest}:{market}"
+        elif action == "entry":
+            spec = (
+                f"{side}|{str(kind).lower()}|{float(entry or 0):.10f}|"
+                f"{float(sl or 0):.10f}|{float(tp1 or 0):.10f}|"
+                f"{float(tp2 or 0):.10f}"
+            )
+            digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:12]
+            key = f"{episode_id}:entry:{digest}:{market}"
+        elif action == "cancel_entry":
+            spec = (
+                f"{side}|{str(kind).lower()}|{float(entry or 0):.10f}|"
+                f"{float(sl or 0):.10f}|{float(tp1 or 0):.10f}|"
+                f"{float(tp2 or 0):.10f}"
+            )
+            digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:12]
+            key = f"{episode_id}:cancel_entry:{digest}:{market}"
+        else:
+            key = f"{episode_id}:{action}:{market}"
+        self._ensure_worker()
+        with self._lock:
+            existing = self._state["events"].get(key)
+            if existing and existing.get("status") not in {"retry", "failed"}:
+                if not (action == "protect" and existing.get("status") == "done"):
+                    return False
+            event = {
+                "key": key,
+                "action": action,
+                "episode_id": episode_id,
+                "symbol": market,
+                "side": side,
+                "signal_price": float(price) if price else None,
+                "entry": float(entry) if entry else None,
+                "kind": str(kind or "").lower(),
+                "sl": float(sl) if sl else None,
+                "tp1": float(tp1) if tp1 else None,
+                "tp2": float(tp2) if tp2 else None,
+                "half_closed": bool(half_closed),
+                "clOrdId": self._clord_id(key),
+                "status": "queued",
+                "attempts": 0,
+                "attempted": False,
+                "created_at": time.time(),
+            }
+            self._persist_event(event)
+            self._queue.put(event)
+        return True
+
+    @staticmethod
+    def _clord_id(key: str) -> str:
+        return "bnt" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:28]
+
+    def _worker_loop(self) -> None:
+        next_refresh = 0.0
+        while True:
+            now = time.monotonic()
+            if now >= next_refresh:
+                self._refresh_status()
+                next_refresh = time.monotonic() + 3.0
+            wait = max(0.05, min(1.0, next_refresh - time.monotonic()))
+            try:
+                event = self._queue.get(timeout=wait)
+            except queue.Empty:
+                continue
+            self._process_event(event)
+
+    def _refresh_status(self) -> None:
+        if self._client is None:
+            return
+        symbol = self._market
+        try:
+            balance = self._client.account()
+            position, leverage = self._client.position_snapshot(symbol)
+            bridge_orders = self._client.bridge_orders(symbol)
+            entry_orders = [
+                row for row in bridge_orders
+                if str(row.get("clientOrderId") or "").startswith("bntE")
+            ]
+            if position is None:
+                protection_state = "entry_pending" if entry_orders else "flat"
+                protection_ok = True
+            else:
+                prefixes = {
+                    str(row.get("clientOrderId") or "")[:4]
+                    for row in bridge_orders
+                }
+                has_sl = "bnts" in prefixes
+                has_tp_full = "bnt2" in prefixes
+                if has_sl and has_tp_full:
+                    protection_state = "active"
+                elif has_sl:
+                    protection_state = "sl_only"
+                else:
+                    protection_state = "missing"
+                protection_ok = protection_state == "active"
+            now = time.time()
+            with self._lock:
+                self._status.update({
+                    "connected": True,
+                    "symbol": symbol,
+                    "account_equity": balance.get("total_eq"),
+                    "usdt_equity": balance.get("usdt_eq"),
+                    "usdt_available": balance.get("usdt_avail"),
+                    "position_side": position["side"] if position else "",
+                    "position_contracts": float(position["quantity"]) if position else 0.0,
+                    "position_avg_px": position["avg_px"] if position else None,
+                    "position_upl": position["upl"] if position else None,
+                    "liquidation_price": position.get("liquidation_price") if position else None,
+                    "margin_type": (
+                        position.get("margin_type")
+                        if position else getattr(self._client, "last_margin_type", None)
+                    ),
+                    "protection_state": protection_state,
+                    "protection_ok": protection_ok,
+                    "entry_orders": len(entry_orders),
+                    "entry_order_id": _order_ref(entry_orders[0]) if entry_orders else "",
+                    "entry_price": (
+                        float(entry_orders[0].get("price") or entry_orders[0].get("stopPrice"))
+                        if entry_orders and (
+                            entry_orders[0].get("price") is not None
+                            or entry_orders[0].get("stopPrice") is not None
+                        ) else None
+                    ),
+                    "bridge_open_orders": len(bridge_orders),
+                    "account_leverage": leverage,
+                    "last_refresh_ts": now,
+                    "refresh_error": "",
+                })
+            self._last_refresh_log = 0.0
+        except Exception as exc:
+            text = _safe_error(exc)
+            with self._lock:
+                self._status["connected"] = False
+                self._status["refresh_error"] = text
+                self._status["last_refresh_ts"] = time.time()
+            if self._last_refresh_log == 0.0 or time.monotonic() - self._last_refresh_log > 60:
+                _LOG.warning("币安模拟盘状态刷新失败：%s", text)
+                self._last_refresh_log = time.monotonic()
+
+    def _process_event(self, event: dict) -> None:
+        for attempt in range(1, 4):
+            event["attempts"] = int(event.get("attempts") or 0) + 1
+            event["status"] = "submitting"
+            event["started_at"] = time.time()
+            self._persist_event(event)
+            try:
+                result = self._dispatch_event(event)
+            except Exception as exc:
+                text = _safe_error(exc)
+                retryable = isinstance(exc, httpx.HTTPError) or (
+                    isinstance(exc, BinanceApiError) and exc.transient
+                )
+                event["last_error"] = text
+                if retryable and attempt < 3:
+                    event["status"] = "retry"
+                    self._persist_event(event)
+                    with self._lock:
+                        self._status["order_error"] = text
+                    time.sleep(1.5 * attempt)
+                    continue
+                event["status"] = "failed"
+                event["finished_at"] = time.time()
+                self._persist_event(event)
+                with self._lock:
+                    self._status["order_error"] = text
+                _LOG.warning(
+                    "币安模拟盘同步失败 %s %s：%s",
+                    event.get("episode_id"), event.get("action"), text,
+                )
+                return
+            event["status"] = "done"
+            event["result"] = result
+            event["finished_at"] = time.time()
+            self._persist_event(event)
+            with self._lock:
+                self._status["last_order_id"] = str(event.get("orderId") or "")
+                self._status["last_order_action"] = event.get("action") or ""
+                self._status["last_sync_ts"] = time.time()
+                self._status["order_error"] = ""
+            _LOG.info(
+                "币安模拟盘同步完成 %s %s",
+                event.get("episode_id"), event.get("action"),
+            )
+            return
+
+    def _dispatch_event(self, event: dict) -> dict:
+        action = event["action"]
+        if action == "entry":
+            return self._sync_entry(event)
+        if action == "cancel_entry":
+            return self._sync_cancel_entry(event)
+        if action == "open":
+            return self._sync_open(event)
+        if action == "half":
+            return self._sync_half(event)
+        if action == "close":
+            return self._sync_close(event)
+        if action == "protect":
+            return self._sync_protect(event)
+        raise BinanceBridgeError(f"未知同步动作 {action}")
+
+    def _instrument(self, symbol: str) -> dict:
+        cached = self._instruments.get(symbol)
+        if cached is None:
+            cached = self._client.instrument(symbol)
+            self._instruments[symbol] = cached
+        return cached
+
+    def _episode_state(self, episode_id: str) -> dict:
+        with self._lock:
+            value = self._state.get("episodes", {}).get(episode_id)
+            return dict(value) if isinstance(value, dict) else {}
+
+    def _set_episode_state(self, episode_id: str, **fields) -> dict:
+        with self._lock:
+            episodes = self._state.setdefault("episodes", {})
+            current = dict(episodes.get(episode_id) or {})
+            current.update(fields)
+            current["updated_at"] = time.time()
+            episodes[episode_id] = current
+            self._save_state()
+            return current
+
+    def _event_spec(self, event: dict) -> dict[str, float]:
+        episode = self._episode_state(str(event.get("episode_id") or ""))
+        out = {}
+        for field in ("sl", "tp1", "tp2"):
+            value = event.get(field)
+            if value is None:
+                value = episode.get(field)
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                number = 0.0
+            out[field] = number
+        if not all(math.isfinite(value) and value > 0 for value in out.values()):
+            raise BinanceBridgeError("币安模拟盘保护单缺少完整的止损/止盈价格")
+        return out
+
+    def _next_protection_batch(self, event: dict) -> str:
+        batch = str(event.get("protection_batch") or "")
+        if batch:
+            return batch
+        seed = f"{event.get('key')}:{time.time_ns()}"
+        batch = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
+        event["protection_batch"] = batch
+        self._persist_event(event)
+        return batch
+
+    def _bridge_orders(self, symbol: str) -> list[dict]:
+        if hasattr(self._client, "bridge_orders"):
+            return self._client.bridge_orders(symbol)
+        rows = []
+        for row in self._client.open_orders(symbol):
+            if not isinstance(row, dict):
+                continue
+            clid = str(row.get("clientOrderId") or row.get("clientAlgoId") or "")
+            if clid.startswith("bnt"):
+                item = dict(row)
+                item["clientOrderId"] = clid
+                item["orderId"] = _order_ref(row)
+                rows.append(item)
+        return rows
+
+    def _has_full_protection(self, symbol: str) -> bool:
+        prefixes = {
+            str(row.get("clientOrderId") or "")[:4]
+            for row in self._bridge_orders(symbol)
+        }
+        return "bnts" in prefixes and "bnt2" in prefixes
+
+    def _verify_open_settings(self, position: dict) -> None:
+        target_leverage = int(self.config["leverage"])
+        actual_leverage = position.get("leverage")
+        if (actual_leverage is not None
+                and abs(float(actual_leverage) - target_leverage) > 1e-9):
+            raise BinanceBridgeError(
+                f"币安模拟盘实际杠杆 {actual_leverage}x 与目标 {target_leverage}x 不一致"
+            )
+        margin_type = str(position.get("margin_type") or "").lower()
+        if margin_type and margin_type != "cross":
+            raise BinanceBridgeError(
+                f"币安模拟盘保证金模式 {margin_type} 与目标 cross 不一致"
+            )
+
+    def _protect_open_or_close(self, event: dict, position: dict, *,
+                               half_closed: bool) -> dict:
+        symbol = event["symbol"]
+        episode_id = str(event.get("episode_id") or "")
+        try:
+            self._verify_open_settings(position)
+            return self._ensure_protection(
+                event, position, half_closed=half_closed
+            )
+        except Exception as exc:
+            if not self._has_full_protection(symbol):
+                latest = self._client.position(symbol)
+                if latest is not None:
+                    self._emergency_close(event, latest)
+                    self._set_episode_state(
+                        episode_id,
+                        opened=True,
+                        flat=True,
+                        protection=None,
+                        protection_abort=True,
+                    )
+            raise BinanceBridgeError(
+                f"开仓保护设置失败，已避免继续裸仓：{_safe_error(exc)}"
+            ) from exc
+
+    def _wait_position(self, symbol: str, *, expect_side: str | None = None,
+                       expect_flat: bool = False, timeout: float = 3.0) -> tuple[dict | None, float | None]:
+        deadline = time.monotonic() + timeout
+        snapshot = None
+        leverage = None
+        while True:
+            snapshot, leverage = self._client.position_snapshot(symbol)
+            if expect_flat and snapshot is None:
+                return None, leverage
+            if expect_side and snapshot is not None and snapshot["side"] == expect_side:
+                return snapshot, leverage
+            if time.monotonic() >= deadline:
+                return snapshot, leverage
+            time.sleep(0.2)
+
+    def _emergency_close(self, event: dict, position: dict) -> None:
+        symbol = event["symbol"]
+        info = self._instrument(symbol)
+        step = info["step_size"]
+        quantity = _floor_step(position["quantity"], step)
+        if quantity <= 0:
+            quantity = position["quantity"]
+        size = _fmt_qty(quantity, step)
+        exit_side = "sell" if position["side"] == "buy" else "buy"
+        hedge = self._client.is_hedge_mode()
+        pos_side = None
+        if hedge:
+            pos_side = position.get("position_side")
+            if pos_side not in {"LONG", "SHORT"}:
+                pos_side = "LONG" if position["side"] == "buy" else "SHORT"
+        clid = (str(event.get("clOrdId") or "bnt")[:30] + "x")
+        order = None
+        if event.get("liquidation_abort_attempted"):
+            order = self._client.get_order(symbol, clid=clid)
+        if order is None:
+            event["liquidation_abort_attempted"] = True
+            self._persist_event(event)
+            try:
+                order = self._client.place_market_order(
+                    symbol, exit_side, size, clid,
+                    reduce_only=not hedge, position_side=pos_side,
+                )
+            except BinanceApiError as exc:
+                if "duplicate" in exc.message.lower():
+                    order = self._client.get_order(symbol, clid=clid)
+                if order is None:
+                    raise
+        if not order.get("orderId"):
+            raise BinanceBridgeError("强平保护平仓单缺少 orderId")
+        self._client.await_order(
+            symbol, order_id=str(order["orderId"]), clid=clid, timeout=6.0
+        )
+        self._client.cancel_bridge_orders(symbol)
+
+    def _verify_liquidation_safety(self, event: dict, position: dict,
+                                   sl: float | None = None) -> None:
+        if sl in (None, 0):
+            sl = self._event_spec(event)["sl"]
+        liquidation = position.get("liquidation_price")
+        if liquidation is None or float(liquidation) <= 0:
+            return
+        side = position["side"]
+        unsafe = (
+            (side == "buy" and float(liquidation) >= float(sl))
+            or (side == "sell" and float(liquidation) <= float(sl))
+        )
+        if not unsafe:
+            return
+        self._emergency_close(event, position)
+        self._set_episode_state(
+            str(event.get("episode_id") or ""),
+            opened=True,
+            open_quantity=str(position["quantity"]),
+            flat=True,
+            liquidation_abort=True,
+            protection=None,
+        )
+        raise BinanceBridgeError(
+            f"币安模拟盘强平价 {liquidation} 位于策略止损 {sl} 之前，已紧急平仓"
+        )
+
+    def _place_protection_idempotent(self, event: dict, kind: str, *, side: str,
+                                     stop_price: str, clid: str,
+                                     close_position: bool,
+                                     quantity: str | None = None,
+                                     reduce_only: bool = False,
+                                     position_side: str | None = None) -> dict:
+        symbol = event["symbol"]
+        existing = self._client.get_algo_order(symbol, clid=clid)
+        if existing is not None:
+            status = str(
+                existing.get("algoStatus") or existing.get("status") or ""
+            ).upper()
+            if status in {"NEW", "TRIGGERED"}:
+                return existing
+            raise BinanceBridgeError(f"保护单 {clid} 已处于 {status or 'unknown'} 状态")
+        try:
+            if kind == "sl":
+                return self._client.place_stop_market(
+                    symbol, side, stop_price, clid,
+                    close_position=close_position, quantity=quantity,
+                    reduce_only=reduce_only, position_side=position_side,
+                )
+            return self._client.place_take_profit_market(
+                symbol, side, stop_price, clid,
+                close_position=close_position, quantity=quantity,
+                reduce_only=reduce_only, position_side=position_side,
+            )
+        except BinanceApiError as exc:
+            if "duplicate" in exc.message.lower():
+                found = self._client.get_algo_order(symbol, clid=clid)
+                if found is not None:
+                    return found
+            raise
+
+    def _ensure_protection(self, event: dict, position: dict, *,
+                           half_closed: bool) -> dict:
+        symbol = event["symbol"]
+        spec = self._event_spec(event)
+        info = self._instrument(symbol)
+        tick = info["tick_size"]
+        step = info["step_size"]
+        minimum = info["min_qty"]
+        side = position["side"]
+        avg_px = float(position["avg_px"])
+        sl, tp1, tp2 = spec["sl"], spec["tp1"], spec["tp2"]
+        if side == "buy":
+            valid = sl < avg_px < tp1 <= tp2
+        else:
+            valid = sl > avg_px > tp1 >= tp2
+        if not valid:
+            raise BinanceBridgeError(
+                f"止损/止盈方向与持仓不一致：side={side} avg={avg_px} sl={sl} tp1={tp1} tp2={tp2}"
+            )
+        batch = self._next_protection_batch(event)
+        hedge = self._client.is_hedge_mode()
+        pos_side = None
+        if hedge:
+            pos_side = position.get("position_side")
+            if pos_side not in {"LONG", "SHORT"}:
+                pos_side = "LONG" if side == "buy" else "SHORT"
+        exit_side = "sell" if side == "buy" else "buy"
+        existing_orders = self._bridge_orders(symbol)
+
+        def active_rows(prefix: str) -> list[dict]:
+            return [
+                row for row in existing_orders
+                if str(row.get("clientOrderId") or "").startswith(prefix)
+                and str(
+                    row.get("algoStatus") or row.get("status") or ""
+                ).upper() == "NEW"
+            ]
+
+        def matches(row: dict, order_type: str, price_text: str,
+                    close_position: bool, qty_text: str | None = None) -> bool:
+            row_type = str(row.get("orderType") or row.get("type") or "").upper()
+            if row_type != order_type:
+                return False
+            if str(row.get("side") or "").upper() != exit_side.upper():
+                return False
+            trigger = (
+                row.get("triggerPrice")
+                if row.get("triggerPrice") is not None
+                else row.get("stopPrice")
+            )
+            if _fmt_price(trigger, tick) != price_text:
+                return False
+            if bool(row.get("closePosition")) != bool(close_position):
+                return False
+            if not close_position and qty_text is not None:
+                if _fmt_qty(_decimal(row.get("quantity")), step) != qty_text:
+                    return False
+            return True
+
+        def choose(prefix: str, order_type: str, price_text: str,
+                   close_position: bool, qty_text: str | None = None) -> dict | None:
+            rows = [
+                row for row in active_rows(prefix)
+                if matches(row, order_type, price_text, close_position, qty_text)
+            ]
+            if not rows:
+                return None
+            return max(rows, key=lambda row: float(row.get("createTime") or 0))
+
+        def latest(prefix: str) -> dict | None:
+            rows = active_rows(prefix)
+            if not rows:
+                return None
+            return max(rows, key=lambda row: float(row.get("createTime") or 0))
+
+        def restore(row: dict) -> dict:
+            old_clid = str(row.get("clientOrderId") or "")
+            old_type = str(row.get("orderType") or row.get("type") or "").upper()
+            old_trigger = (
+                row.get("triggerPrice")
+                if row.get("triggerPrice") is not None
+                else row.get("stopPrice")
+            )
+            old_side = str(row.get("side") or exit_side)
+            old_close = bool(row.get("closePosition"))
+            old_qty = str(row.get("quantity") or "") or None
+            old_reduce = bool(row.get("reduceOnly"))
+            old_pos_side = row.get("positionSide")
+            if old_type == "STOP_MARKET":
+                return self._client.place_stop_market(
+                    symbol, old_side, str(old_trigger), old_clid,
+                    close_position=old_close,
+                    quantity=None if old_close else old_qty,
+                    reduce_only=old_reduce and not old_close,
+                    position_side=old_pos_side,
+                )
+            return self._client.place_take_profit_market(
+                symbol, old_side, str(old_trigger), old_clid,
+                close_position=old_close,
+                quantity=None if old_close else old_qty,
+                reduce_only=old_reduce and not old_close,
+                position_side=old_pos_side,
+            )
+
+        def ensure_one(kind: str, prefix: str, order_type: str, price_text: str,
+                       close_position: bool, qty_text: str | None = None,
+                       quantity_arg: str | None = None,
+                       reduce_only: bool = False) -> dict:
+            reused = choose(
+                prefix, order_type, price_text, close_position, qty_text
+            )
+            if reused is not None:
+                return reused
+            old = latest(prefix)
+            if old is not None:
+                self._client.cancel_bridge_orders(symbol, prefixes=(prefix,))
+            try:
+                return self._place_protection_idempotent(
+                    event, kind, side=exit_side, stop_price=price_text,
+                    clid=prefix + batch, close_position=close_position,
+                    quantity=quantity_arg, reduce_only=reduce_only,
+                    position_side=pos_side,
+                )
+            except Exception as exc:
+                new_clid = prefix + batch
+                try:
+                    found = self._client.get_algo_order(symbol, clid=new_clid)
+                except Exception:
+                    found = None
+                if found is not None and str(
+                        found.get("algoStatus") or found.get("status") or ""
+                ).upper() in {"NEW", "TRIGGERED"}:
+                    return found
+                if old is not None:
+                    try:
+                        restore(old)
+                    except Exception as restore_exc:
+                        raise BinanceBridgeError(
+                            f"新保护单失败且旧保护单恢复失败："
+                            f"{_safe_error(exc)} / {_safe_error(restore_exc)}"
+                        ) from exc
+                raise
+
+        sl_order = ensure_one(
+            "sl", "bnts", "STOP_MARKET", _fmt_price(sl, tick),
+            close_position=True,
+        )
+        same_tp = Decimal(str(tp1)) == Decimal(str(tp2))
+        tp2_price = tp1 if same_tp else tp2
+        tp2_price_text = _fmt_price(tp2_price, tick)
+        tp2_order = ensure_one(
+            "tp", "bnt2", "TAKE_PROFIT_MARKET", tp2_price_text,
+            close_position=True,
+        )
+        tp1_order = None
+        if not half_closed and not same_tp:
+            half_qty = _floor_step(position["quantity"] * Decimal("0.5"), step)
+            if half_qty >= minimum:
+                tp1_qty_text = _fmt_qty(half_qty, step)
+                tp1_order = ensure_one(
+                    "tp", "bnt1", "TAKE_PROFIT_MARKET", _fmt_price(tp1, tick),
+                    close_position=False, qty_text=tp1_qty_text,
+                    quantity_arg=tp1_qty_text, reduce_only=not hedge,
+                )
+        protection = {
+            "batch": batch,
+            "sl_order_id": _order_ref(sl_order),
+            "tp1_order_id": _order_ref(tp1_order) if tp1_order else "",
+            "tp2_order_id": _order_ref(tp2_order),
+            "sl": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "half_closed": bool(half_closed),
+        }
+        keep_ids = {
+            protection["sl_order_id"],
+            protection["tp1_order_id"],
+            protection["tp2_order_id"],
+        }
+        self._client.cancel_bridge_orders(
+            symbol,
+            keep_order_ids=keep_ids,
+            prefixes=("bnts", "bnt1", "bnt2"),
+        )
+        with self._lock:
+            self._status.update({
+                "sl_order_id": protection["sl_order_id"],
+                "tp1_order_id": protection["tp1_order_id"],
+                "tp2_order_id": protection["tp2_order_id"],
+                "protection_state": "active" if (tp1_order or tp2_order) else "sl_only",
+                "protection_ok": bool(sl_order and (tp1_order or tp2_order)),
+            })
+        episode_id = str(event.get("episode_id") or "")
+        episode = self._episode_state(episode_id)
+        episode_fields = {
+            "opened": True,
+            "side": position["side"],
+            "sl": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "half_closed": bool(half_closed),
+            "protection": protection,
+        }
+        if not half_closed and not episode.get("open_quantity"):
+            episode_fields["open_quantity"] = str(position["quantity"])
+        self._set_episode_state(episode_id, **episode_fields)
+        return protection
+
+    def _target_quantity(self, symbol: str, price: float) -> tuple[Decimal, Decimal]:
+        info = self._instrument(symbol)
+        step = info["step_size"]
+        minimum = info["min_qty"]
+        min_notional = info["min_notional"]
+        if price <= 0 or step <= 0:
+            raise BinanceBridgeError("币安模拟盘合约规格或价格无效")
+        target_notional = Decimal(str(self.config["margin_usdt"])) * Decimal(str(self.config["leverage"]))
+        raw = target_notional / Decimal(str(price))
+        quantity = _floor_step(raw, step)
+        if quantity <= 0 or quantity < minimum:
+            raise BinanceBridgeError(
+                f"目标名义价值 {target_notional} USDT 计算出的数量 {quantity} 小于最小下单量 {minimum}"
+            )
+        if quantity * Decimal(str(price)) < min_notional:
+            raise BinanceBridgeError(
+                f"目标订单名义价值低于币安最小名义价值 {min_notional} USDT"
+            )
+        return quantity, target_notional
+
+    def _submit_and_wait(self, event: dict, *, side: str, quantity: str,
+                         reduce_only: bool, position_side: str | None) -> dict:
+        symbol = event["symbol"]
+        clid = event["clOrdId"]
+        order = None
+        if event.get("attempted"):
+            order = self._client.get_order(symbol, clid=clid)
+        if order is None:
+            event["attempted"] = True
+            self._persist_event(event)
+            try:
+                order = self._client.place_market_order(
+                    symbol, side, quantity, clid,
+                    reduce_only=reduce_only, position_side=position_side,
+                )
+            except BinanceApiError as exc:
+                if "duplicate" in exc.message.lower():
+                    order = self._client.get_order(symbol, clid=clid)
+                if order is None:
+                    raise
+        order_id = str(order.get("orderId") or event.get("orderId") or "")
+        if not order_id:
+            raise BinanceBridgeError("币安模拟盘订单缺少 orderId")
+        event["orderId"] = order_id
+        event["order_side"] = side
+        event["order_size"] = quantity
+        event["reduce_only"] = bool(reduce_only)
+        event["status"] = "submitted"
+        self._persist_event(event)
+        return self._client.await_order(symbol, order_id=order_id, clid=clid, timeout=10.0)
+
+    def _sync_entry(self, event: dict) -> dict:
+        symbol = event["symbol"]
+        side = event.get("side")
+        kind = str(event.get("kind") or "").lower()
+        if side not in {"buy", "sell"}:
+            raise BinanceBridgeError("入场挂单方向无效")
+        if kind not in {"limit", "stop"}:
+            raise BinanceBridgeError("入场挂单类型无效")
+        try:
+            entry = float(event.get("entry") or 0)
+        except (TypeError, ValueError):
+            entry = 0.0
+        if not math.isfinite(entry) or entry <= 0:
+            raise BinanceBridgeError("入场挂单缺少有效触发价")
+        spec = self._event_spec(event)
+        clid = event["clOrdId"]
+        existing = self._client.get_order(symbol, clid=clid)
+        if existing is not None:
+            status = str(existing.get("status") or "").upper()
+            if status in _ORDER_TERMINAL:
+                raise BinanceBridgeError(
+                    f"币安模拟盘入场挂单已处于 {status} 状态，不能重复提交"
+                )
+            return {
+                "status": "pending",
+                "order_id": str(existing.get("orderId") or ""),
+                "quantity": str(existing.get("origQty") or ""),
+                "entry": entry,
+                "note": "入场挂单已在币安模拟盘等待成交",
+            }
+        position = self._client.position(symbol)
+        if position is not None:
+            if position["side"] == side:
+                protection = self._protect_open_or_close(
+                    event, position, half_closed=False
+                )
+                return {
+                    "status": "already_open",
+                    "quantity": float(position["quantity"]),
+                    "note": "币安模拟盘已有同向持仓，未重复挂入场单",
+                    "protection": protection,
+                }
+            raise BinanceBridgeError("币安模拟盘已有反向持仓，拒绝叠加反向入场单")
+        self._client.set_cross_margin(symbol)
+        target_leverage = int(self.config["leverage"])
+        self._client.ensure_leverage(symbol, target_leverage)
+        info = self._instrument(symbol)
+        tick = info["tick_size"]
+        quantity, target_notional = self._target_quantity(symbol, entry)
+        size = _fmt_qty(quantity, info["step_size"])
+        price_text = _fmt_price(entry, tick)
+        self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
+        hedge = self._client.is_hedge_mode()
+        position_side = (
+            ("LONG" if side == "buy" else "SHORT") if hedge else None
+        )
+        order = self._client.place_entry_order(
+            symbol, side, size, price_text, kind, clid,
+            position_side=position_side,
+        )
+        order_id = str(order.get("orderId") or "")
+        event["orderId"] = order_id
+        event["order_side"] = side
+        event["order_size"] = size
+        event["entry_price"] = float(price_text)
+        event["target_notional_usdt"] = float(target_notional)
+        event["order_kind"] = kind
+        self._persist_event(event)
+        self._set_episode_state(
+            str(event.get("episode_id") or ""),
+            side=side,
+            sl=spec["sl"],
+            tp1=spec["tp1"],
+            tp2=spec["tp2"],
+            entry_order_id=order_id,
+            entry_order_clid=clid,
+            entry_order_price=float(price_text),
+            entry_order_kind=kind,
+            entry_order_status="NEW",
+            opened=False,
+        )
+        return {
+            "status": "pending",
+            "order_id": order_id,
+            "quantity": size,
+            "entry": float(price_text),
+            "target_notional_usdt": float(target_notional),
+            "note": "入场挂单已提交币安模拟盘，等待触价成交",
+        }
+
+    def _sync_cancel_entry(self, event: dict) -> dict:
+        symbol = event["symbol"]
+        episode_id = str(event.get("episode_id") or "")
+        canceled = self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
+        position = self._client.position(symbol)
+        expected_side = event.get("side")
+        if position is not None and (
+                not expected_side or position["side"] == expected_side):
+            self._emergency_close(event, position)
+            self._set_episode_state(
+                episode_id,
+                opened=True,
+                flat=True,
+                protection=None,
+                entry_order_status="CANCELED_AFTER_FILL",
+            )
+            return {
+                "status": "closed_filled_entry",
+                "canceled": canceled,
+                "note": "取消信号前入场挂单已成交，已同步市价平仓",
+            }
+        self._set_episode_state(
+            episode_id,
+            entry_order_status="CANCELED",
+            entry_order_id="",
+            entry_order_clid="",
+        )
+        return {
+            "status": "canceled",
+            "canceled": canceled,
+            "note": "币安模拟盘入场挂单已撤销",
+        }
+
+    def _sync_open(self, event: dict) -> dict:
+        symbol = event["symbol"]
+        episode_id = str(event.get("episode_id") or "")
+        expected_side = event.get("side")
+        if expected_side not in {"buy", "sell"}:
+            raise BinanceBridgeError("开仓方向无效")
+        spec = self._event_spec(event)
+        position = self._client.position(symbol)
+        if position is not None:
+            if position["side"] == expected_side:
+                self._verify_liquidation_safety(event, position, spec["sl"])
+                protection = self._protect_open_or_close(
+                    event, position, half_closed=bool(event.get("half_closed"))
+                )
+                return {
+                    "status": "already_open",
+                    "quantity": float(position["quantity"]),
+                    "note": "币安模拟盘已有同向持仓，未重复开仓",
+                    "protection": protection,
+                }
+            raise BinanceBridgeError("币安模拟盘已有反向持仓，拒绝重复/反向叠加")
+        episode = self._episode_state(episode_id)
+        if episode.get("opened"):
+            self._client.cancel_bridge_orders(symbol)
+            return {
+                "status": "already_managed_flat",
+                "note": "该局已在币安模拟盘开过仓，当前为空仓，未自动重开",
+            }
+        self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
+        target_leverage = int(self.config["leverage"])
+        self._client.set_cross_margin(symbol)
+        self._client.ensure_leverage(symbol, target_leverage)
+        price = self._client.price(symbol)
+        quantity, target_notional = self._target_quantity(symbol, price)
+        info = self._instrument(symbol)
+        size = _fmt_qty(quantity, info["step_size"])
+        event["quantity"] = size
+        event["target_notional_usdt"] = float(target_notional)
+        event["price_at_submit"] = price
+        hedge = self._client.is_hedge_mode()
+        position_side = ("LONG" if expected_side == "buy" else "SHORT") if hedge else None
+        order = self._submit_and_wait(
+            event, side=expected_side, quantity=size,
+            reduce_only=False, position_side=position_side,
+        )
+        filled, _ = self._wait_position(symbol, expect_side=expected_side, timeout=3.0)
+        if filled is None:
+            raise BinanceBridgeError("开仓订单成交后币安模拟盘未显示持仓")
+        self._set_episode_state(
+            episode_id,
+            opened=True,
+            open_quantity=str(filled["quantity"]),
+            side=filled["side"],
+            leverage=target_leverage,
+            entry_price=filled["avg_px"],
+        )
+        self._verify_liquidation_safety(event, filled, spec["sl"])
+        protection = self._protect_open_or_close(
+            event, filled, half_closed=False
+        )
+        return {
+            "status": "filled",
+            "quantity": size,
+            "filled_quantity": float(filled["quantity"]),
+            "target_notional_usdt": float(target_notional),
+            "avg_px": filled.get("avg_px") or order.get("avgPrice"),
+            "liquidation_price": filled.get("liquidation_price"),
+            "protection": protection,
+        }
+
+    def _sync_protect(self, event: dict) -> dict:
+        symbol = event["symbol"]
+        episode_id = str(event.get("episode_id") or "")
+        position, _ = self._client.position_snapshot(symbol)
+        if position is None:
+            self._client.cancel_bridge_orders(symbol)
+            self._set_episode_state(episode_id, flat=True, protection=None)
+            return {"status": "already_flat", "note": "币安模拟盘当前无持仓"}
+        expected_side = event.get("side")
+        if expected_side and position["side"] != expected_side:
+            raise BinanceBridgeError(
+                f"本地持仓方向 {expected_side} 与币安模拟盘持仓方向 {position['side']} 不一致"
+            )
+        self._verify_liquidation_safety(event, position)
+        half_closed = bool(event.get("half_closed"))
+        episode = self._episode_state(episode_id)
+        try:
+            open_qty = Decimal(str(episode.get("open_quantity") or "0"))
+        except (InvalidOperation, TypeError, ValueError):
+            open_qty = Decimal("0")
+        if (not half_closed and open_qty > 0
+                and position["quantity"] <= open_qty * Decimal("0.6")):
+            half_closed = True
+        protection = self._ensure_protection(event, position, half_closed=half_closed)
+        self._set_episode_state(episode_id, half_closed=half_closed)
+        return {
+            "status": "protected",
+            "half_closed": half_closed,
+            "protection": protection,
+        }
+
+    def _sync_half(self, event: dict) -> dict:
+        symbol = event["symbol"]
+        episode_id = str(event.get("episode_id") or "")
+        position, _ = self._client.position_snapshot(symbol)
+        if position is None:
+            self._client.cancel_bridge_orders(symbol)
+            self._set_episode_state(episode_id, flat=True, protection=None)
+            return {"status": "already_flat", "note": "币安模拟盘当前无持仓"}
+        expected_side = event.get("side")
+        if expected_side and position["side"] != expected_side:
+            raise BinanceBridgeError(
+                f"本地持仓方向 {expected_side} 与币安模拟盘持仓方向 {position['side']} 不一致"
+            )
+        episode = self._episode_state(episode_id)
+        try:
+            open_qty = Decimal(str(episode.get("open_quantity") or "0"))
+        except (InvalidOperation, TypeError, ValueError):
+            open_qty = Decimal("0")
+        if open_qty > 0 and position["quantity"] <= open_qty * Decimal("0.6"):
+            self._verify_liquidation_safety(event, position)
+            protection = self._ensure_protection(event, position, half_closed=True)
+            self._set_episode_state(episode_id, half_closed=True)
+            return {
+                "status": "already_half",
+                "note": "币安模拟盘 TP1 已成交半仓，未重复减仓",
+                "position_quantity": float(position["quantity"]),
+                "protection": protection,
+            }
+        info = self._instrument(symbol)
+        step = info["step_size"]
+        minimum = info["min_qty"]
+        target = _floor_step(position["quantity"] * Decimal("0.5"), step)
+        if target <= 0 or target < minimum:
+            protection = self._ensure_protection(event, position, half_closed=True)
+            self._set_episode_state(episode_id, half_closed=True)
+            return {
+                "status": "skipped",
+                "note": f"半仓数量 {target} 小于最小下单量 {minimum}，将在最终平仓时全部平掉",
+                "position_quantity": float(position["quantity"]),
+                "protection": protection,
+            }
+        size = _fmt_qty(target, step)
+        exit_side = "sell" if position["side"] == "buy" else "buy"
+        hedge = self._client.is_hedge_mode()
+        pos_side = None
+        if hedge:
+            pos_side = position.get("position_side")
+            if pos_side not in {"LONG", "SHORT"}:
+                pos_side = "LONG" if position["side"] == "buy" else "SHORT"
+        # 先撤止盈单，保留交易所硬止损；若半仓市价单提交失败则恢复完整保护。
+        try:
+            self._client.cancel_bridge_orders(symbol, prefixes=("bnt1", "bnt2"))
+            order = self._submit_and_wait(
+                event, side=exit_side, quantity=size,
+                reduce_only=not hedge, position_side=pos_side,
+            )
+        except Exception as exc:
+            current = self._client.position(symbol)
+            if current is None:
+                self._client.cancel_bridge_orders(symbol)
+                self._set_episode_state(
+                    episode_id, flat=True, half_closed=True, protection=None
+                )
+                return {
+                    "status": "already_flat",
+                    "note": "半仓处理时币安模拟盘已无持仓，未重复下单",
+                }
+            try:
+                self._ensure_protection(event, current, half_closed=False)
+            except Exception as restore_exc:
+                raise BinanceBridgeError(
+                    f"半仓下单失败且保护单恢复失败：{_safe_error(restore_exc)}"
+                ) from exc
+            raise
+        deadline = time.monotonic() + 3.0
+        remaining = position
+        while True:
+            remaining, _ = self._client.position_snapshot(symbol)
+            if remaining is None or remaining["quantity"] < position["quantity"]:
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        if remaining is None:
+            self._client.cancel_bridge_orders(symbol)
+            self._set_episode_state(episode_id, flat=True, half_closed=True, protection=None)
+            return {
+                "status": "filled",
+                "side": exit_side,
+                "quantity": size,
+                "avg_px": order.get("avgPrice"),
+                "remaining_quantity": 0.0,
+            }
+        self._verify_liquidation_safety(event, remaining)
+        protection = self._ensure_protection(event, remaining, half_closed=True)
+        self._set_episode_state(episode_id, half_closed=True)
+        return {
+            "status": "filled",
+            "side": exit_side,
+            "quantity": size,
+            "avg_px": order.get("avgPrice"),
+            "remaining_quantity": float(remaining["quantity"]),
+            "protection": protection,
+        }
+
+    def _sync_close(self, event: dict) -> dict:
+        symbol = event["symbol"]
+        episode_id = str(event.get("episode_id") or "")
+        position, _ = self._client.position_snapshot(symbol)
+        if position is None:
+            self._client.cancel_bridge_orders(symbol)
+            self._set_episode_state(episode_id, flat=True, half_closed=True, protection=None)
+            return {"status": "already_flat", "note": "币安模拟盘当前无持仓"}
+        expected_side = event.get("side")
+        if expected_side and position["side"] != expected_side:
+            raise BinanceBridgeError(
+                f"本地持仓方向 {expected_side} 与币安模拟盘持仓方向 {position['side']} 不一致"
+            )
+        info = self._instrument(symbol)
+        step = info["step_size"]
+        target = _floor_step(position["quantity"], step)
+        if target <= 0:
+            target = position["quantity"]
+        size = _fmt_qty(target, step)
+        exit_side = "sell" if position["side"] == "buy" else "buy"
+        hedge = self._client.is_hedge_mode()
+        pos_side = None
+        if hedge:
+            pos_side = position.get("position_side")
+            if pos_side not in {"LONG", "SHORT"}:
+                pos_side = "LONG" if position["side"] == "buy" else "SHORT"
+        # 先平仓、后撤保护单，避免平仓失败时把交易所硬止损也撤掉。
+        try:
+            order = self._submit_and_wait(
+                event, side=exit_side, quantity=size,
+                reduce_only=not hedge, position_side=pos_side,
+            )
+        except Exception:
+            current = self._client.position(symbol)
+            if current is None:
+                self._client.cancel_bridge_orders(symbol)
+                self._set_episode_state(
+                    episode_id, flat=True, half_closed=True, protection=None
+                )
+                return {
+                    "status": "already_flat",
+                    "note": "平仓提交时保护单已触发并清空持仓",
+                }
+            raise
+        remaining, _ = self._wait_position(symbol, expect_flat=True, timeout=3.0)
+        if remaining is not None:
+            raise BinanceBridgeError(
+                f"平仓后币安模拟盘仍有剩余持仓 {remaining['quantity']}"
+            )
+        self._client.cancel_bridge_orders(symbol)
+        self._set_episode_state(episode_id, flat=True, half_closed=True, protection=None)
+        return {
+            "status": "filled",
+            "side": exit_side,
+            "quantity": size,
+            "avg_px": order.get("avgPrice"),
+        }
+
+
+BRIDGE = BinanceExecutionBridge()
+
+
+def check_connection(config_file: Path | None = None) -> dict:
+    """只读健康检查：验证签名、余额、持仓、合约规格，不下单。"""
+    config = load_config(config_file)
+    configured = bool(
+        config.get("api_key") and config.get("secret_key") and not config.get("base_error")
+    )
+    result = {
+        "ok": False,
+        "configured": configured,
+        "demo": True,
+        "testnet": True,
+        "base": config.get("base"),
+        "margin_usdt": config.get("margin_usdt"),
+        "leverage": config.get("leverage"),
+        "symbol": config.get("symbol"),
+    }
+    if not configured:
+        result["error"] = config.get("base_error") or "未配置币安模拟盘凭据"
+        return result
+    client = BinanceClient(config)
+    try:
+        symbol = config["symbol"]
+        instrument = client.instrument(symbol)
+        balance = client.account()
+        position, leverage = client.position_snapshot(symbol)
+        pending_orders = client.open_orders(symbol) + client.open_algo_orders(symbol)
+        price = client.price(symbol)
+        target_notional = Decimal(str(config["margin_usdt"])) * Decimal(str(config["leverage"]))
+        raw = target_notional / Decimal(str(price))
+        quantity = _floor_step(raw, instrument["step_size"])
+        if quantity < instrument["min_qty"]:
+            raise BinanceBridgeError(
+                f"目标数量 {quantity} 小于最小下单量 {instrument['min_qty']}"
+            )
+        if quantity * Decimal(str(price)) < instrument["min_notional"]:
+            raise BinanceBridgeError(
+                f"目标订单名义价值低于最小名义价值 {instrument['min_notional']} USDT"
+            )
+        result.update({
+            "ok": True,
+            "price": price,
+            "quantity_for_target": _fmt_qty(quantity, instrument["step_size"]),
+            "target_notional_usdt": float(target_notional),
+            "instrument": {
+                "step_size": str(instrument["step_size"]),
+                "min_qty": str(instrument["min_qty"]),
+                "max_qty": str(instrument["max_qty"]),
+                "min_notional": str(instrument["min_notional"]),
+                "quantity_precision": instrument["quantity_precision"],
+            },
+            "account_equity": balance.get("total_eq"),
+            "usdt_equity": balance.get("usdt_eq"),
+            "usdt_available": balance.get("usdt_avail"),
+            "account_leverage": leverage,
+            "position": None if position is None else {
+                "side": position["side"],
+                "quantity": float(position["quantity"]),
+                "avg_px": position["avg_px"],
+                "upl": position["upl"],
+            },
+            "open_orders": len(pending_orders),
+        })
+    except Exception as exc:
+        result["error"] = _safe_error(exc)
+    return result
+
+
+if __name__ == "__main__":
+    print(json.dumps(check_connection(), ensure_ascii=False, indent=2))
