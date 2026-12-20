@@ -269,6 +269,7 @@ class LiveEngine:
         self.connectivity_failed = False
         self.orderflow_on = True                # 默认开启订单流/期权辅助
         self.heat_ai_on = True                  # 默认开启热力图/成交量辅助
+        self.pyramid_add_enabled = True         # 默认开启持仓期间同向加仓
         self.feishu_webhook_url = ""
         self._restore_settings()                # 读回上次设置页存的值（没有就用默认）
         prefix = f'.heat_{instance_id}' if instance_id else '.heat'
@@ -1200,8 +1201,10 @@ class LiveEngine:
         self.ai.stream_end = self._flush_stream
         self.ai.market_provider = self._market_context
         self.ai.flow_enabled = lambda: bool(self.orderflow_on)
+        self.ai.add_enabled = lambda: bool(getattr(self, "pyramid_add_enabled", True))
         # 本地历史报价属于固定品种和周期，不能用于实时行情的同根先后判定。
-        self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=False)
+        self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=False,
+                                    allow_same_side_add=bool(getattr(self, "pyramid_add_enabled", True)))
 
     def _new_episode_at(self, df, last_idx: int):
         """从指定下标开局（历史回放用）：last_idx 是开局 plan 能看到的最后一根已收盘。
@@ -1245,6 +1248,7 @@ class LiveEngine:
             return
         self.orderflow_on = bool(s.get("orderflow", self.orderflow_on))
         self.heat_ai_on = bool(s.get("heat_ai", self.heat_ai_on))
+        self.pyramid_add_enabled = bool(s.get("pyramid_add", self.pyramid_add_enabled))
         url = s.get("feishu_webhook_url")
         if isinstance(url, str) and _FEISHU_URL.fullmatch(url):
             self.feishu_webhook_url = url
@@ -1263,6 +1267,7 @@ class LiveEngine:
             return True
         data = {"symbol": self.symbol, "interval": self.interval, "source": self.source,
                 "orderflow": self.orderflow_on, "heat_ai": self.heat_ai_on,
+                "pyramid_add": self.pyramid_add_enabled,
                 "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
                 "cards_per_side": C.CARDS_PER_SIDE, "feishu_webhook_url": self.feishu_webhook_url}
         try:
@@ -1288,6 +1293,7 @@ class LiveEngine:
             "cards_per_side": C.CARDS_PER_SIDE, "min_tp1_retry": C.MAX_TP1_RETRY,
             "orderflow": self.orderflow_on,
             "heat_ai": self.heat_ai_on,
+            "pyramid_add": self.pyramid_add_enabled,
             "feishu_configured": bool(self.feishu_webhook_url),
             "model": LLM.model_config(),
         }
@@ -1303,6 +1309,7 @@ class LiveEngine:
         if not isinstance(url, str) or (url.strip() and not _FEISHU_URL.fullmatch(url.strip())):
             return {"ok": False, "error": "请填写飞书自定义机器人的 HTTPS Webhook URL"}
         previous_heat_ai = self.heat_ai_on
+        previous_pyramid_add = self.pyramid_add_enabled
         try:
             if "atr_mult" in body:
                 C.ATR_MULT = max(0.1, min(3.0, float(body["atr_mult"]))); changed.append("区间ATR")
@@ -1314,6 +1321,10 @@ class LiveEngine:
                 self.orderflow_on = bool(body["orderflow"]); changed.append("订单流辅助")
             if "heat_ai" in body:
                 self.heat_ai_on = bool(body["heat_ai"]); changed.append("热力图/成交量辅助")
+            if "pyramid_add" in body:
+                if not isinstance(body["pyramid_add"], bool):
+                    raise ValueError("同向加仓开关必须是布尔值")
+                self.pyramid_add_enabled = body["pyramid_add"]; changed.append("同向加仓")
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": f"参数错误：{e}"}
         # 模型 base/model/key（key 留空=不改）
@@ -1328,6 +1339,7 @@ class LiveEngine:
                                     analyze_now=analyze_now, save_on_change=False)
             if not r.get("ok"):
                 self.heat_ai_on = previous_heat_ai
+                self.pyramid_add_enabled = previous_pyramid_add
                 return r
             if self.heat_ai_on != previous_heat_ai and "热力图/成交量辅助" not in changed:
                 changed.append("热力图/成交量辅助")
@@ -1340,8 +1352,35 @@ class LiveEngine:
             if changed and not self._save_settings():
                 self.feishu_webhook_url = previous_url
                 self.heat_ai_on = previous_heat_ai
+                self.pyramid_add_enabled = previous_pyramid_add
                 return {"ok": False, "error": "设置未能存盘"}
+        if self.runner is not None:
+            self.runner.allow_same_side_add = self.pyramid_add_enabled
+        if previous_pyramid_add and not self.pyramid_add_enabled:
+            self._cancel_same_side_add_pending()
         return {"ok": True, "changed": changed, "config": self.get_config()}
+
+    def _cancel_same_side_add_pending(self):
+        """关闭同向加仓时，撤销持仓中尚未成交的同向加仓挂单。"""
+        r = self.runner
+        if r is None or r.ep is None or r.done:
+            return
+        with self.lock:
+            st = r.state
+            pos, order = st.position, st.pending
+            if pos is None or order is None or order.side != pos.side:
+                return
+            previous_order = dataclasses.replace(order)
+            previous_position = dataclasses.replace(pos)
+            st.pending = None
+            self._save_active()
+        self._notify_step_events(
+            previous_order=previous_order,
+            previous_position=previous_position,
+            previous_done=False,
+            previous_half_closed=bool(previous_position.half_closed),
+            bar_close=float(self.price or 0.0),
+        )
 
     def request_switch(self, symbol: str | None, interval: str | None, source: str | None = None,
                        *, analyze_now: bool = False, save_on_change: bool = True) -> dict:

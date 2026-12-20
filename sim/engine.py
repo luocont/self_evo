@@ -375,12 +375,13 @@ class EpisodeRunner:
     """
 
     def __init__(self, decider: Decider, episode_id: str, *, use_ticks: bool = True,
-                 costs: ExecutionCosts | None = None):
+                 costs: ExecutionCosts | None = None, allow_same_side_add: bool = True):
         self.costs = costs or ExecutionCosts()
         self._reviews = []
         self._bars = []
         self.decider = decider
         self.use_ticks = use_ticks
+        self.allow_same_side_add = allow_same_side_add
         self.episode_id = episode_id
         self.ep: Episode | None = None
         self.done = False
@@ -773,7 +774,7 @@ class EpisodeRunner:
             return False
         st = self.state
         before = deepcopy(st)
-        _apply_decision(dec, st)
+        _apply_decision(dec, st, allow_same_side_add=self.allow_same_side_add)
         # 每根用 AI 重判的支撑/阻力更新区间带（只更新显示参考，不动已有挂单/持仓）。
         self._update_zone(dec, bar)
         trace = getattr(self.decider, "last_trace", None)
@@ -857,7 +858,7 @@ def _rezone(df, decider, j, prev_atr):
     return new_plan, upper_band, lower_band, new_atr
 
 
-def _apply_decision(dec: BarDecision, state: EpisodeState):
+def _apply_decision(dec: BarDecision, state: EpisodeState, *, allow_same_side_add: bool = True):
     from . import rules
     a = dec.action
     if a in ("place_stop", "place_limit") and state.position is None:
@@ -873,6 +874,9 @@ def _apply_decision(dec: BarDecision, state: EpisodeState):
         if dec.side not in ("buy", "sell"):
             return
         if dec.side == p.side:
+            if not allow_same_side_add:
+                dec.reason = "持仓期间同向加仓功能已关闭，忽略本次同向加仓信号。" + dec.reason
+                return
             if p.half_closed:
                 dec.reason = "TP1 已平半仓，当前不再同向加仓。" + dec.reason
                 return

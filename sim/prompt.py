@@ -296,8 +296,8 @@ ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信
 
 你能选的动作（action）只有这些：
 - hold：这一根不动。
-- place_stop：空仓时挂突破开仓单；持仓且方向相同时挂同向突破加仓单。
-- place_limit：空仓时挂限价开仓单；持仓且方向相同时挂同向限价加仓单。
+- place_stop：空仓时挂突破开仓单{STOP_ADD_HINT}。
+- place_limit：空仓时挂限价开仓单{LIMIT_ADD_HINT}。
 - cancel：撤掉当前挂单。
 - modify：仅持仓时可用，只能将尚未触发的止盈目标向盈利方向延伸。
 
@@ -312,7 +312,7 @@ CVD 背离自主判断参考（仅当下方 K 线提供 净量/cvd 时结合价�
 - 极速单边强趋势中的短暂背离也可能继续被趋势碾压，请结合 20EMA、大周期方向与信号棒形态综合判断，并在 reason 里写清 CVD 是否有背离以及是否影响你的决策。
 
 注意：你不能主动市价平仓。有持仓时，出场靠止盈(tp1/tp2)、止损、反向平仓触发单、或到时间自动平仓。
-持仓期间若给出同方向 place_stop/place_limit，系统会在该入场价再挂一笔 10 USDT 保证金挂单；成交后按等额批次合并到原仓位，并继续共享原仓位的止损与止盈目标。只有你判断趋势延续结构明确、值得追加风险时才发同向加仓信号，不要每根无意义重复挂单。TP1 已平半仓后不再接受同向加仓。
+{ADD_RULE_TEXT}
 持仓期间若给出反向挂单（如持多单时下空单 place_stop/place_limit，或持空单时下多单），系统会自动将其转为当前持仓的反向平仓触发单：价格触及该挂单价即直接平仓结束本局，不会反手开新仓；也可以 cancel 撤掉该平仓挂单。
 成交后原止损永久锁定，不得通过 modify 移动、保本或追踪。即使历史案例做过，也不能照做。
 多单新目标必须高于该目标当前价，空单必须低于该目标当前价；TP1 不得比 TP2 更远。
@@ -367,12 +367,27 @@ modify 时 entry 和 sl 必须填 0，只填要延伸的 tp1 或 tp2 的新价�
 
 def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
                         cards_text: str, min_tp1_pts: float = 0.0,
-                        atr: float = 0.0, extra: str = "", *, include_flow: bool = True) -> tuple[str, str]:
+                        atr: float = 0.0, extra: str = "", *, include_flow: bool = True,
+                        allow_add: bool = True) -> tuple[str, str]:
     """每次把全部 seed 资料放进 system，让模型自己判周期。
     cycle 只用于选经验卡（卡仍按模型上一根报告的周期发）。"""
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
+    stop_add_hint = "；持仓且方向相同时挂同向突破加仓单" if allow_add else ""
+    limit_add_hint = "；持仓且方向相同时挂同向限价加仓单" if allow_add else ""
+    add_rule_text = (
+        "持仓期间若给出同方向 place_stop/place_limit，系统会在该入场价再挂一笔 10 USDT 保证金挂单；"
+        "成交后按等额批次合并到原仓位，并继续共享原仓位的止损与止盈目标。"
+        "只有你判断趋势延续结构明确、值得追加风险时才发同向加仓信号，不要每根无意义重复挂单。"
+        "TP1 已平半仓后不再接受同向加仓。"
+        if allow_add else
+        "当前“持仓期间同向加仓”已关闭：持仓期间不要发出同方向 place_stop/place_limit，"
+        "程序会直接忽略；需要离场防守时可发反向平仓触发单，或在原止损止盈下继续 hold/cancel/modify。"
+    )
     system = (DECIDE_SYSTEM.replace("H1", high).replace("M15", base)
               .replace("{MIN_TP1_ATR}", f"{C.MIN_TP1_ATR:g}")
+              .replace("{STOP_ADD_HINT}", stop_add_hint)
+              .replace("{LIMIT_ADD_HINT}", limit_add_hint)
+              .replace("{ADD_RULE_TEXT}", add_rule_text)
               + "\n\n【全部参考资料（五个周期都在，自己判断当前是哪个）】\n" + all_seed())
     parts = []
     if min_tp1_pts > 0:

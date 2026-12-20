@@ -86,6 +86,18 @@ def test_cvd_pivots_and_decide_prompt_expose_bullish_divergence():
         assert "净量 cvd" not in user_no_flow
 
 
+def test_decide_prompt_respects_pyramid_add_toggle():
+    df = _make_bullish_div_df()
+    with patch.object(P.D, "h1_closed_before", return_value=pd.DataFrame()):
+        enabled, _ = P.build_decide_prompt(df, "空仓", "震荡区间", "", allow_add=True)
+        disabled, _ = P.build_decide_prompt(df, "空仓", "震荡区间", "", allow_add=False)
+    assert "持仓且方向相同时挂同向突破加仓单" in enabled
+    assert "同方向 place_stop/place_limit" in enabled
+    assert "持仓且方向相同时挂同向突破加仓单" not in disabled
+    assert "当前“持仓期间同向加仓”已关闭" in disabled
+    assert "程序会直接忽略" in disabled
+
+
 def test_tradeflow_detects_wick_reversal_bullish_divergence():
     df = _make_bullish_div_df()
     res = tradeflow.features(df, "15m")

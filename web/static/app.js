@@ -1397,6 +1397,11 @@
             <button data-f="cards_per_side" data-d="5">+</button></div></div>
           <div class="set-hint">每次决策的正向、负向案例各自上限。新卡按动作相对不动的模拟净差分类，旧版 V2 仅按整局盈亏补充。</div>
         </div>
+        <div class="settings-item">
+          <div class="set-row"><label for="setPyramidAdd">持仓期间同向加仓</label>
+            <label class="switch"><input type="checkbox" id="setPyramidAdd" aria-label="持仓期间同向加仓" ${CFG.pyramid_add ? "checked" : ""}><span class="slider"></span></label></div>
+          <div class="set-hint">开启后，持仓期间出现同方向信号会再挂一笔 10 USDT 保证金的加仓单，成交后与原仓位按等额批次合并，并共享原止损止盈；关闭后新的同向加仓信号会被忽略，尚未成交的同向加仓挂单会撤销，原持仓的止损、止盈和反向平仓触发单不受影响。TP1 已平半仓后始终不再加仓。此开关对所有监控市场统一生效。</div>
+        </div>
       </div>
 
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上显示</span></div>
@@ -1475,6 +1480,11 @@
       const r = await postCfg({ [f]: cur });
       if (r) { CFG = r.config; const el = { min_tp1_atr: "vMinTp1", atr_mult: "vAtr", cards_per_side: "vCards" }[f]; if (el) $(el).textContent = CFG[f]; }
     });
+    $("setPyramidAdd").onchange = async () => {
+      const control = $("setPyramidAdd");
+      const r = await postCfg({ pyramid_add: control.checked });
+      if (r) CFG = r.config; else control.checked = !control.checked;
+    };
     for (const [id, key, available, target, label, message] of [
       ["setOF", "orderflow", isBinance, "binance_spot", "币安现货", "此辅助使用币安合约和期权接口，在币安现货与合约模式下均可开启。"],
       ["setHeatAI", "heat_ai", isBinance, "binance_spot", "币安现货", "挂单热力图和成交量分布需要币安订单簿与成交量数据。"],

@@ -30,6 +30,7 @@ class AIDecider:
         self.market_provider = None
         self.market_context = {}
         self.flow_enabled = None        # 可选 callable()->bool，控制 K 线表是否附带 净量/cvd
+        self.add_enabled = None         # 可选 callable()->bool，控制提示词是否允许同向加仓
         self.stream_sink = None         # 兼容旧接口：callable(piece,kind)
         self.stream_open = None         # 实盘：callable(phase)，一根K线决策开始时开一段
         self.stream_factory = None      # 实盘：callable(phase, try_idx)->sink，写入当前段
@@ -96,6 +97,15 @@ class AIDecider:
 
     def _include_flow(self) -> bool:
         fn = getattr(self, "flow_enabled", None)
+        if fn is None:
+            return True
+        try:
+            return bool(fn())
+        except Exception:
+            return True
+
+    def _include_add(self) -> bool:
+        fn = getattr(self, "add_enabled", None)
         if fn is None:
             return True
         try:
@@ -191,9 +201,12 @@ class AIDecider:
         min_tp1_pts = C.MIN_TP1_ATR * atr        # 程序先算好 TP1 至少离入场多少点
         # 把"至少多少点"直接写进提示词，AI 不用自己估 ATR。
         inc_flow = self._include_flow()
+        allow_add = self._include_add()
         dec_kw = {"min_tp1_pts": min_tp1_pts, "atr": atr, "extra": self._extra(mode)}
         if "include_flow" in inspect.signature(P.build_decide_prompt).parameters:
             dec_kw["include_flow"] = inc_flow
+        if "allow_add" in inspect.signature(P.build_decide_prompt).parameters:
+            dec_kw["allow_add"] = allow_add
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text, **dec_kw)
         if self.market_context:
             user = '在决策JSON中增加 flow_effect 字符串，简述市场证据如何影响本次动作；没有影响写 none。\n' + user

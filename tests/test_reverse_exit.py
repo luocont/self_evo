@@ -11,7 +11,7 @@ from sim import engine as E, prompt as P
 from web import live, markets
 
 
-def replay(actions, bars, costs=None):
+def replay(actions, bars, costs=None, *, allow_same_side_add=True):
     decisions = iter(actions)
 
     class Trader:
@@ -25,7 +25,11 @@ def replay(actions, bars, costs=None):
                       columns=['open', 'high', 'low', 'close'])
     df['time'] = df.index * 900
     df['atr'] = 1.0
-    runner = E.EpisodeRunner(Trader(), 'rev_test', use_ticks=False, costs=costs or E.ExecutionCosts(0, 0, 0))
+    runner = E.EpisodeRunner(
+        Trader(), 'rev_test', use_ticks=False,
+        costs=costs or E.ExecutionCosts(0, 0, 0),
+        allow_same_side_add=allow_same_side_add,
+    )
     runner.begin(df, 0)
     for j in range(1, len(df)):
         if runner.feed(df, j):
@@ -195,6 +199,35 @@ class ReverseExitTests(unittest.TestCase):
         self.assertEqual((pos.sl, pos.tp1, pos.tp2), (95.0, 105.0, 108.0))
         self.assertAlmostEqual(runner.state.risk, 6.0)
 
+    def test_same_side_add_can_be_disabled(self):
+        runner = replay(
+            [buy_stop(), E.BarDecision('place_stop', 'buy', 102, 97, 107, 110)],
+            [
+                (99, 101, 98.5, 100),
+                (100, 101, 99, 100.5),
+                (100.5, 103, 99, 102),
+            ],
+            allow_same_side_add=False,
+        )
+        step = runner.ep.steps[3]
+        self.assertFalse(step['extra']['applied'])
+        self.assertIn('同向加仓功能已关闭', step['decision']['reason'])
+        self.assertIsNone(runner.state.pending)
+        self.assertEqual(runner.state.position.units, 1.0)
+
+    def test_disabling_add_keeps_reverse_exit_available(self):
+        runner = replay(
+            [buy_stop(), E.BarDecision('place_stop', 'sell', 98, 101, 93, 90)],
+            [
+                (99, 101, 98.5, 100),
+                (100, 101, 99, 99.5),
+                (99.5, 99.8, 97, 97.5),
+            ],
+            allow_same_side_add=False,
+        )
+        self.assertEqual(runner.ep.outcome, '反向平仓')
+        self.assertEqual(runner.ep.steps[-1]['extra']['exit'], 98.0)
+
     def test_merged_add_keeps_shared_targets_and_scales_r_correctly(self):
         runner = replay(
             [buy_stop(), E.BarDecision('place_stop', 'buy', 102, 97, 107, 110)],
@@ -335,6 +368,73 @@ class ReverseExitTests(unittest.TestCase):
 
 
 class HeatAiAutoOffTests(unittest.TestCase):
+    def test_pyramid_add_setting_persists_and_is_exposed_to_frontend(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / '.live_settings.json'
+            eng = live.LiveEngine(symbol='XAUTUSDT', interval='15m', settings_path=cfg_path,
+                                  heat_cache=None, source='binance_spot')
+            self.assertTrue(eng.get_config()['pyramid_add'])
+            self.assertTrue(eng._save_settings())
+            res = eng.set_config({'pyramid_add': False})
+            self.assertTrue(res['ok'])
+            self.assertIn('同向加仓', res['changed'])
+            self.assertFalse(res['config']['pyramid_add'])
+            saved = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertFalse(saved['pyramid_add'])
+
+            restored = live.LiveEngine(symbol='XAUTUSDT', interval='15m', settings_path=cfg_path,
+                                       heat_cache=None, source='binance_spot')
+            self.assertFalse(restored.pyramid_add_enabled)
+            self.assertFalse(restored.get_config()['pyramid_add'])
+
+    def test_disabling_pyramid_add_cancels_pending_same_side_order(self):
+        eng = live.LiveEngine(symbol='XAUTUSDT', interval='15m', settings_path=None, heat_cache=None)
+        runner = replay(
+            [buy_stop(), E.BarDecision('place_stop', 'buy', 102, 97, 107, 110)],
+            [
+                (99, 101, 98.5, 100),
+                (100, 101, 99, 100.5),
+            ],
+        )
+        self.assertEqual(runner.state.position.units, 1.0)
+        self.assertIsNotNone(runner.state.pending)
+        self.assertEqual(runner.state.pending.side, 'buy')
+        runner.done = False
+        eng.runner = runner
+        eng.price = 100.5
+        res = eng.set_config({'pyramid_add': False})
+        self.assertTrue(res['ok'])
+        self.assertIsNone(runner.state.pending)
+        self.assertFalse(runner.allow_same_side_add)
+        self.assertEqual(runner.state.position.units, 1.0)
+
+    def test_multi_market_pyramid_add_setting_is_shared_and_persisted(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            single = root / '.live_settings.json'
+            multi = root / '.multi_settings.json'
+            single.write_text(json.dumps({
+                'source': 'binance_spot', 'symbol': 'BTCUSDT',
+                'interval': '15m', 'heat_ai': False,
+            }), encoding='utf-8')
+            with patch.object(live, 'LIVE_EP_DIR', root / 'episodes'), \
+                 patch.object(live, 'LIVE_CARDS_DIR', root / 'cards'), \
+                 patch.object(live.LiveEngine, 'start', Mock()), \
+                 patch.object(live.LiveEngine, 'stop', Mock()):
+                mgr = markets.MarketManager(multi, single_settings_path=single)
+                self.assertTrue(mgr.engines['m1'].get_config()['pyramid_add'])
+                result = mgr.set_config({'pyramid_add': False})
+                self.assertTrue(result['ok'])
+                self.assertFalse(result['config']['pyramid_add'])
+                self.assertFalse(mgr.engines['m1'].pyramid_add_enabled)
+                self.assertFalse(mgr.shared['pyramid_add'])
+                saved = json.loads(multi.read_text(encoding='utf-8'))
+                self.assertFalse(saved['pyramid_add'])
+
+                restored = markets.MarketManager(multi, single_settings_path=single)
+                self.assertFalse(restored.engines['m1'].pyramid_add_enabled)
+                self.assertFalse(restored.engines['m1'].get_config()['pyramid_add'])
+
     def test_single_market_leaving_binance_turns_off_heat_ai(self):
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / '.live_settings.json'

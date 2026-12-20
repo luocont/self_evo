@@ -19,6 +19,7 @@ _RULES = {'atr_mult': ('ATR_MULT', float, .1, 3.),
           'min_tp1_atr': ('MIN_TP1_ATR', float, 0., 10.),
           'cards_per_side': ('CARDS_PER_SIDE', int, 1, 60)}
 _SHARED = {'orderflow': 'orderflow_on', 'heat_ai': 'heat_ai_on',
+           'pyramid_add': 'pyramid_add_enabled',
            'feishu_webhook_url': 'feishu_webhook_url'}
 
 
@@ -52,7 +53,7 @@ def _globals(data):
         except (ValueError, TypeError, OverflowError):
             raise ValueError(f'参数错误：{key}') from None
         values[key] = max(low, min(high, value))
-    for key in ('orderflow', 'heat_ai'):
+    for key in ('orderflow', 'heat_ai', 'pyramid_add'):
         if not isinstance(data.get(key, True), bool):
             raise ValueError(f'参数错误：{key}')
         values[key] = data.get(key, True)
@@ -144,6 +145,8 @@ class MarketManager:
         with e.lock:
             for key, attr in _SHARED.items():
                 setattr(e, attr, self.shared[key])
+            if e.runner is not None:
+                e.runner.allow_same_side_add = e.pyramid_add_enabled
 
     def _save(self):
         rows = [dict(id=mid, paused=e.paused, **dict(zip(_FIELDS, _target(e))))
