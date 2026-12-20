@@ -277,6 +277,57 @@ def test_binance_signal_transitions_mirror_to_demo(monkeypatch):
     assert calls == []
 
 
+def test_binance_signal_transitions_mirror_same_side_add(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        binance_broker.BRIDGE, "enqueue",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or True,
+    )
+    position = Position("buy", 61.0, 60.5, 62.0, 63.0)
+    engine = object.__new__(live.LiveEngine)
+    engine.source = "binance"
+    engine.symbol = "SOLUSDT"
+    engine.price = 61.6
+    engine.runner = SimpleNamespace(
+        episode_id="unused",
+        ep=SimpleNamespace(episode_id="live_0002"),
+        state=SimpleNamespace(
+            position=position,
+            pending=Order("stop", "buy", 61.5, 60.5, 62.0, 63.0),
+        ),
+        done=False,
+    )
+    engine._sync_binance_transition(position, False)
+    assert calls[-1][0][0] == "entry"
+    assert calls[-1][1]["side"] == "buy"
+    assert calls[-1][1]["units"] == 2
+    assert calls[-1][1]["entry"] == 61.5
+
+    calls.clear()
+    previous = Position("buy", 61.0, 60.5, 62.0, 63.0)
+    previous_add = Order("stop", "buy", 61.5, 60.5, 62.0, 63.0)
+    engine.runner.state.pending = Order("stop", "sell", 60.8, 0.0, 0.0, 0.0)
+    engine._sync_binance_transition(previous, False, previous_add)
+    assert calls[-1][0][0] == "cancel_entry"
+    assert calls[-1][1]["units"] == 2
+
+    calls.clear()
+    previous = Position("buy", 61.0, 60.5, 62.0, 63.0)
+    position.entry = 61.25
+    position.units = 2.0
+    position.initial_risk = 0.75
+    engine.runner.state.pending = None
+    engine._sync_binance_transition(previous, False)
+    assert calls == [(
+        ("add", "live_0002"),
+        {
+            "side": "buy", "symbol": "SOLUSDT", "price": 61.6,
+            "sl": 60.5, "tp1": 62.0, "tp2": 63.0,
+            "half_closed": False, "units": 2,
+        },
+    )]
+
+
 class FakeBinanceClient:
     def __init__(self, *, liquidation_price=None, initial_position=None):
         self.position_state = initial_position
@@ -320,11 +371,22 @@ class FakeBinanceClient:
         }))
         qty = Decimal(str(quantity))
         if side == "buy":
-            self.position_state = {
-                "side": "buy", "quantity": qty, "avg_px": 61.35, "upl": 0.0,
-                "position_side": "BOTH", "leverage": self.leverage,
-                "liquidation_price": self.liquidation_price, "margin_type": "cross",
-            }
+            if self.position_state is not None and self.position_state["side"] == "buy":
+                old_qty = Decimal(str(self.position_state["quantity"]))
+                total = old_qty + qty
+                avg = (
+                    Decimal(str(self.position_state["avg_px"])) * old_qty
+                    + Decimal("61.35") * qty
+                ) / total
+                self.position_state = dict(
+                    self.position_state, quantity=total, avg_px=float(avg)
+                )
+            else:
+                self.position_state = {
+                    "side": "buy", "quantity": qty, "avg_px": 61.35, "upl": 0.0,
+                    "position_side": "BOTH", "leverage": self.leverage,
+                    "liquidation_price": self.liquidation_price, "margin_type": "cross",
+                }
         elif self.position_state is not None:
             remaining = self.position_state["quantity"] - qty
             if remaining <= Decimal("0.0001"):
@@ -600,6 +662,122 @@ def test_binance_entry_order_waits_for_fill_and_can_be_canceled(tmp_path):
     })
     assert canceled["status"] == "canceled"
     assert client.orders == {}
+
+
+def _open_position(quantity="0.81", avg="61.35"):
+    return {
+        "side": "buy", "quantity": Decimal(quantity), "avg_px": float(avg),
+        "upl": 0.0, "position_side": "BOTH", "leverage": 5.0,
+        "liquidation_price": None, "margin_type": "cross",
+    }
+
+
+def _add_entry_event(units=2):
+    return {
+        "key": f"live_0001:entry:add:{units}:SOLUSDT",
+        "action": "entry",
+        "episode_id": "live_0001",
+        "symbol": "SOLUSDT",
+        "side": "buy",
+        "kind": "limit",
+        "entry": 61.0,
+        "sl": 60.5,
+        "tp1": 62.0,
+        "tp2": 63.0,
+        "units": units,
+        "clOrdId": f"bntEadd{units}",
+        "status": "queued",
+        "attempts": 0,
+        "attempted": False,
+        "created_at": 1.0,
+    }
+
+
+def test_binance_same_side_entry_waits_as_add_order(tmp_path):
+    client = FakeBinanceClient(initial_position=_open_position())
+    bridge = _bridge(tmp_path, client)
+    bridge._state["episodes"]["live_0001"] = {
+        "opened": True, "bridge_units": 1, "open_quantity": "0.81",
+        "sl": 60.5, "tp1": 62.0, "tp2": 63.0,
+    }
+    result = bridge._sync_entry(_add_entry_event())
+    assert result["status"] == "pending"
+    assert result["units"] == 2
+    entry = [call[1] for call in client.calls if call[0] == "entry"][0]
+    assert entry["quantity"] == "0.81"
+    assert entry["price"] == "61.00"
+    assert not any(call[0] == "market" for call in client.calls)
+    episode = bridge._episode_state("live_0001")
+    assert episode["entry_is_add"] is True
+    assert episode["entry_base_quantity"] == "0.81"
+
+
+def test_binance_add_sync_cancels_entry_and_adds_one_equal_tranche(tmp_path):
+    client = FakeBinanceClient(initial_position=_open_position())
+    bridge = _bridge(tmp_path, client)
+    bridge._state["episodes"]["live_0001"] = {
+        "opened": True, "bridge_units": 1, "open_quantity": "0.81",
+        "sl": 60.5, "tp1": 62.0, "tp2": 63.0,
+    }
+    bridge._sync_entry(_add_entry_event())
+    add_event = {
+        **_add_entry_event(),
+        "key": "live_0001:add:2:SOLUSDT",
+        "action": "add", "clOrdId": "bntaddmarket",
+    }
+    result = bridge._sync_add(add_event)
+    assert result["status"] == "added"
+    assert result["units"] == 2
+    assert client.position_state["quantity"] == Decimal("1.62")
+    assert not any(clid.startswith("bntE") for clid in client.orders)
+    episode = bridge._episode_state("live_0001")
+    assert episode["bridge_units"] == 2
+    assert episode["open_quantity"] == "1.62"
+
+
+def test_binance_add_sync_reuses_filled_entry_without_second_market_order(tmp_path):
+    client = FakeBinanceClient(initial_position=_open_position("1.62", "61.0"))
+    bridge = _bridge(tmp_path, client)
+    bridge._state["episodes"]["live_0001"] = {
+        "opened": True, "bridge_units": 1, "open_quantity": "0.81",
+        "entry_is_add": True, "entry_target_units": 2,
+        "sl": 60.5, "tp1": 62.0, "tp2": 63.0,
+    }
+    add_event = {
+        **_add_entry_event(),
+        "key": "live_0001:add:2:SOLUSDT",
+        "action": "add", "clOrdId": "bntaddmarket",
+    }
+    result = bridge._sync_add(add_event)
+    assert result["status"] == "already_filled_entry"
+    assert not any(call[0] == "market" for call in client.calls)
+    assert bridge._episode_state("live_0001")["bridge_units"] == 2
+
+
+def test_binance_cancel_add_reduces_only_filled_tranche(tmp_path):
+    client = FakeBinanceClient(initial_position=_open_position("1.62", "61.0"))
+    bridge = _bridge(tmp_path, client)
+    bridge._state["episodes"]["live_0001"] = {
+        "opened": True, "bridge_units": 1, "open_quantity": "0.81",
+        "entry_is_add": True, "entry_base_quantity": "0.81",
+        "sl": 60.5, "tp1": 62.0, "tp2": 63.0,
+    }
+    event = {
+        "key": "live_0001:cancel_entry:add:SOLUSDT",
+        "action": "cancel_entry", "episode_id": "live_0001",
+        "symbol": "SOLUSDT", "side": "buy", "entry": 61.0,
+        "kind": "limit", "sl": 60.5, "tp1": 62.0, "tp2": 63.0,
+        "units": 2, "clOrdId": "bntcanceladd",
+        "status": "queued", "attempts": 0, "attempted": False,
+        "created_at": 1.0,
+    }
+    result = bridge._sync_cancel_entry(event)
+    assert result["status"] == "reduced_filled_entry"
+    assert result["remaining_quantity"] == pytest.approx(0.81)
+    assert client.position_state["quantity"] == Decimal("0.81")
+    episode = bridge._episode_state("live_0001")
+    assert episode["bridge_units"] == 1
+    assert episode["entry_is_add"] is False
 
 
 def test_binance_protect_reuses_matching_bracket_orders(tmp_path):

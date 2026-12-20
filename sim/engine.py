@@ -76,6 +76,7 @@ class Position:
     initial_risk: float = 0.0   # 入场风险，延伸目标不改变 R 的分母
     tp1_t: int | None = None          # TP1 平半仓所在 K 线开盘时间戳
     tp1_settled_at: int | None = None # 盘中实时触发 TP1 平半仓的时间戳
+    units: float = 1.0                # 同向加仓合并后的等额批次数量
 
 
 @dataclass
@@ -312,6 +313,16 @@ def _do_half_tp1(pos: Position, *, bar_time: int | None = None,
     # 止损保持不动（原始结构位止损）
 
 
+def _merge_add_position(pos: Position, order: Order) -> float:
+    """把一笔等额同向加仓合并进原仓位；止损止盈继续沿用原仓位的共享保护价。"""
+    old_units = max(float(pos.units or 1.0), 1.0)
+    new_units = old_units + 1.0
+    pos.entry = (float(pos.entry) * old_units + float(order.entry)) / new_units
+    pos.units = new_units
+    pos.initial_risk = abs(pos.entry - pos.sl)
+    return pos.initial_risk
+
+
 def _which_first(pos: Position, bar_time: int, sl_price: float, tp_price: float) -> str:
     """同根 K 线同时触及两价，用 tick 找先到的。缺 tick 保守按 sl 先。"""
     if not C.USE_TICK_FOR_SAME_BAR:
@@ -518,19 +529,34 @@ class EpisodeRunner:
         self._finish(outcome, exit_px=exit_px)
 
     def fill_live_pending(self, j: int, bar: dict) -> bool:
-        """实盘盘中检测开仓挂单触价成交，并按成交后可确认行情立即检查盘中止盈止损。"""
+        """实盘盘中检测开仓/同向加仓挂单触价成交，并立即同步仓位。"""
         import time as _time
         st = self.state
         if (not self.active or self.done or self.skip_left or self.ep is None
-                or st.position is not None or st.pending is None):
+                or st.pending is None):
+            return False
+        if st.position is not None and (
+                st.position.half_closed or st.pending.side != st.position.side):
             return False
         if not _fill_pending(st.pending, bar):
             return False
         o = st.pending
+        now_ts = int(_time.time())
+        if st.position is not None:
+            st.risk = _merge_add_position(st.position, o)
+            st.pending = None
+            fill = _snap(
+                j, bar, st, BarDecision("filled"),
+                extra={
+                    "filled_at": o.entry, "intrabar": True,
+                    "settled_at": now_ts, "add": True,
+                },
+            )
+            self.ep.steps.append(fill)
+            return True
         st.risk = abs(o.entry - o.sl)
         st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk)
         st.pending = None
-        now_ts = int(_time.time())
         fill = _snap(j, bar, st, BarDecision("filled"),
                      extra={"filled_at": o.entry, "intrabar": True, "settled_at": now_ts})
         self.ep.steps.append(fill)
@@ -566,6 +592,8 @@ class EpisodeRunner:
             self._finish_auto_exit(j, bar, exit_px, outcome, intrabar=True)
             return True
         if st.position.half_closed and not prev_half:
+            if st.pending is not None and st.pending.side == st.position.side:
+                st.pending = None
             for step in reversed(self.ep.steps):
                 dec = step.get("decision") or {}
                 ex = step.get("extra") or {}
@@ -674,14 +702,41 @@ class EpisodeRunner:
                 st.pending = None
                 self._finish_auto_exit(j, df.iloc[j] if already_filled else bar, exit_px, outcome)
                 return
+            if (st.position.half_closed and st.pending is not None
+                    and st.pending.side == st.position.side):
+                st.pending = None
             if already_filled:
                 if fill_step is not None and st.position.half_closed:
                     fill_step["position"] = asdict(st.position)
                 return
 
-        # 再判挂单是否成交；只用成交后可确认的走势推进当根出场。
-        if st.position is None and st.pending is not None and _fill_pending(st.pending, bar):
+        # 再判挂单是否成交：空仓开新仓，持仓同向单按等额批次合并加仓。
+        can_fill_entry = (
+            st.pending is not None
+            and (
+                st.position is None
+                or (not st.position.half_closed
+                    and st.pending.side == st.position.side)
+            )
+        )
+        if can_fill_entry and _fill_pending(st.pending, bar):
             o = st.pending
+            if st.position is not None:
+                st.pending = None
+                st.risk = _merge_add_position(st.position, o)
+                fill = _snap(
+                    j, bar, st, BarDecision("filled"),
+                    extra={"filled_at": o.entry, "add": True},
+                )
+                self.ep.steps.append(fill)
+                done, exit_px, outcome = _entry_bar_exit(
+                    st.position, o, bar, bar_time, use_ticks=self.use_ticks
+                )
+                if done:
+                    self._finish_auto_exit(j, bar, exit_px, outcome)
+                elif st.position.half_closed:
+                    fill["position"] = asdict(st.position)
+                return
             st.risk = abs(o.entry - o.sl)
             st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2, initial_risk=st.risk)
             st.pending = None
@@ -815,8 +870,28 @@ def _apply_decision(dec: BarDecision, state: EpisodeState):
         state.pending = Order(kind, dec.side, dec.entry, sl, tp1, tp2)
     elif a in ("place_stop", "place_limit") and state.position is not None:
         p = state.position
-        if dec.side not in ("buy", "sell") or dec.side == p.side:
-            return  # 持仓同向不加仓 -> 当作不动
+        if dec.side not in ("buy", "sell"):
+            return
+        if dec.side == p.side:
+            if p.half_closed:
+                dec.reason = "TP1 已平半仓，当前不再同向加仓。" + dec.reason
+                return
+            try:
+                sl, tp1, tp2 = rules.enforce(
+                    dec.side, dec.entry, dec.sl, dec.tp1, dec.tp2
+                )
+            except rules.RuleError:
+                return
+            kind = "stop" if a == "place_stop" else "limit"
+            # 加仓沿用原仓位的共享止损止盈，避免合并后出现两套冲突保护单。
+            state.pending = Order(kind, dec.side, dec.entry, p.sl, p.tp1, p.tp2)
+            dec.sl, dec.tp1, dec.tp2 = p.sl, p.tp1, p.tp2
+            dec.reason = (
+                f"同向加仓{'突破' if kind == 'stop' else '限价'}单 @ {dec.entry:g}；"
+                f"成交后按等额批次合并，共享原止损 {p.sl:g} 与止盈目标。"
+                + dec.reason
+            )
+            return
         if not math.isfinite(dec.entry) or dec.entry <= 0:
             return
         kind = "stop" if a == "place_stop" else "limit"

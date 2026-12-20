@@ -1000,8 +1000,10 @@ class BinanceExecutionBridge:
                 symbol: str | None = None, price: float | None = None,
                 entry: float | None = None, kind: str = "",
                 sl: float | None = None, tp1: float | None = None,
-                tp2: float | None = None, half_closed: bool = False) -> bool:
-        if action not in {"entry", "cancel_entry", "open", "half", "close", "protect"}:
+                tp2: float | None = None, half_closed: bool = False,
+                units: int | None = None) -> bool:
+        if action not in {"entry", "cancel_entry", "open", "add",
+                          "half", "close", "protect"}:
             raise ValueError("不支持的币安模拟盘同步动作")
         if not self.enabled:
             with self._lock:
@@ -1019,7 +1021,7 @@ class BinanceExecutionBridge:
             spec = (
                 f"{side}|{str(kind).lower()}|{float(entry or 0):.10f}|"
                 f"{float(sl or 0):.10f}|{float(tp1 or 0):.10f}|"
-                f"{float(tp2 or 0):.10f}"
+                f"{float(tp2 or 0):.10f}|{int(units or 1)}"
             )
             digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:12]
             key = f"{episode_id}:entry:{digest}:{market}"
@@ -1027,10 +1029,12 @@ class BinanceExecutionBridge:
             spec = (
                 f"{side}|{str(kind).lower()}|{float(entry or 0):.10f}|"
                 f"{float(sl or 0):.10f}|{float(tp1 or 0):.10f}|"
-                f"{float(tp2 or 0):.10f}"
+                f"{float(tp2 or 0):.10f}|{int(units or 1)}"
             )
             digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:12]
             key = f"{episode_id}:cancel_entry:{digest}:{market}"
+        elif action == "add":
+            key = f"{episode_id}:add:{int(units or 0)}:{market}"
         else:
             key = f"{episode_id}:{action}:{market}"
         self._ensure_worker()
@@ -1052,6 +1056,7 @@ class BinanceExecutionBridge:
                 "tp1": float(tp1) if tp1 else None,
                 "tp2": float(tp2) if tp2 else None,
                 "half_closed": bool(half_closed),
+                "units": int(units) if units else None,
                 "clOrdId": self._clord_id(key),
                 "status": "queued",
                 "attempts": 0,
@@ -1207,6 +1212,8 @@ class BinanceExecutionBridge:
             return self._sync_cancel_entry(event)
         if action == "open":
             return self._sync_open(event)
+        if action == "add":
+            return self._sync_add(event)
         if action == "half":
             return self._sync_half(event)
         if action == "close":
@@ -1713,6 +1720,8 @@ class BinanceExecutionBridge:
         if not math.isfinite(entry) or entry <= 0:
             raise BinanceBridgeError("入场挂单缺少有效触发价")
         spec = self._event_spec(event)
+        episode = self._episode_state(str(event.get("episode_id") or ""))
+        bridge_units = int(episode.get("bridge_units") or 0)
         clid = event["clOrdId"]
         existing = self._client.get_order(symbol, clid=clid)
         if existing is not None:
@@ -1729,8 +1738,16 @@ class BinanceExecutionBridge:
                 "note": "入场挂单已在币安模拟盘等待成交",
             }
         position = self._client.position(symbol)
+        requested_units = int(event.get("units") or 0)
+        is_add = False
         if position is not None:
-            if position["side"] == side:
+            if position["side"] != side:
+                raise BinanceBridgeError("币安模拟盘已有反向持仓，拒绝叠加反向入场单")
+            if not bridge_units:
+                bridge_units = 1
+            if not requested_units:
+                requested_units = bridge_units + 1
+            if requested_units <= bridge_units:
                 protection = self._protect_open_or_close(
                     event, position, half_closed=False
                 )
@@ -1740,7 +1757,9 @@ class BinanceExecutionBridge:
                     "note": "币安模拟盘已有同向持仓，未重复挂入场单",
                     "protection": protection,
                 }
-            raise BinanceBridgeError("币安模拟盘已有反向持仓，拒绝叠加反向入场单")
+            is_add = True
+        else:
+            requested_units = 1
         self._client.set_cross_margin(symbol)
         target_leverage = int(self.config["leverage"])
         self._client.ensure_leverage(symbol, target_leverage)
@@ -1777,7 +1796,17 @@ class BinanceExecutionBridge:
             entry_order_price=float(price_text),
             entry_order_kind=kind,
             entry_order_status="NEW",
-            opened=False,
+            entry_is_add=is_add,
+            entry_target_units=requested_units,
+            entry_base_quantity=(
+                str(position["quantity"]) if is_add and position is not None else "0"
+            ),
+            open_quantity=(
+                str(position["quantity"])
+                if is_add and position is not None
+                else str(episode.get("open_quantity") or "")
+            ),
+            opened=bool(episode.get("opened") or is_add),
         )
         return {
             "status": "pending",
@@ -1785,15 +1814,86 @@ class BinanceExecutionBridge:
             "quantity": size,
             "entry": float(price_text),
             "target_notional_usdt": float(target_notional),
-            "note": "入场挂单已提交币安模拟盘，等待触价成交",
+            "units": requested_units,
+            "note": (
+                "同向加仓挂单已提交币安模拟盘，等待触价成交"
+                if is_add else "入场挂单已提交币安模拟盘，等待触价成交"
+            ),
         }
 
     def _sync_cancel_entry(self, event: dict) -> dict:
         symbol = event["symbol"]
         episode_id = str(event.get("episode_id") or "")
+        episode = self._episode_state(episode_id)
+        requested_units = int(event.get("units") or 1)
         canceled = self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
         position = self._client.position(symbol)
         expected_side = event.get("side")
+        if (position is not None and requested_units > 1
+                and bool(episode.get("entry_is_add"))
+                and (not expected_side or position["side"] == expected_side)):
+            base_qty = _decimal(episode.get("entry_base_quantity"), "0")
+            current_qty = _decimal(position["quantity"], "0")
+            if base_qty > 0 and current_qty > base_qty:
+                info = self._instrument(symbol)
+                reduce_qty = _floor_step(current_qty - base_qty, info["step_size"])
+                if reduce_qty <= 0:
+                    raise BinanceBridgeError("取消加仓时待减数量低于合约最小步长")
+                exit_side = "sell" if position["side"] == "buy" else "buy"
+                hedge = self._client.is_hedge_mode()
+                position_side = position.get("position_side") if hedge else None
+                if hedge and position_side not in {"LONG", "SHORT"}:
+                    position_side = "LONG" if position["side"] == "buy" else "SHORT"
+                order = self._client.place_market_order(
+                    symbol, exit_side, _fmt_qty(reduce_qty, info["step_size"]),
+                    event["clOrdId"],
+                    reduce_only=not hedge, position_side=position_side,
+                )
+                self._client.await_order(
+                    symbol, order_id=str(order.get("orderId") or ""),
+                    clid=event["clOrdId"], timeout=10.0,
+                )
+                remaining = self._client.position(symbol)
+                if remaining is None:
+                    self._set_episode_state(
+                        episode_id, opened=True, flat=True, protection=None,
+                        entry_is_add=False, entry_order_status="CANCELED_AFTER_FILL",
+                    )
+                    return {
+                        "status": "closed_filled_entry",
+                        "canceled": canceled,
+                        "note": "取消加仓单时已成交部分超过原仓位，剩余仓位已平",
+                    }
+                protection = self._protect_open_or_close(
+                    event, remaining, half_closed=bool(event.get("half_closed"))
+                )
+                self._set_episode_state(
+                    episode_id,
+                    opened=True,
+                    open_quantity=str(remaining["quantity"]),
+                    entry_is_add=False,
+                    entry_order_status="CANCELED_AFTER_FILL",
+                    entry_order_id="",
+                    entry_order_clid="",
+                    protection=protection,
+                )
+                return {
+                    "status": "reduced_filled_entry",
+                    "canceled": canceled,
+                    "closed_quantity": float(reduce_qty),
+                    "remaining_quantity": float(remaining["quantity"]),
+                    "protection": protection,
+                    "note": "取消加仓信号前挂单已成交，已只减掉新增批次并恢复原仓位保护单",
+                }
+            self._set_episode_state(
+                episode_id, entry_is_add=False, entry_order_status="CANCELED",
+                entry_order_id="", entry_order_clid="",
+            )
+            return {
+                "status": "canceled",
+                "canceled": canceled,
+                "note": "币安模拟盘同向加仓挂单已撤销",
+            }
         if position is not None and (
                 not expected_side or position["side"] == expected_side):
             self._emergency_close(event, position)
@@ -1835,6 +1935,9 @@ class BinanceExecutionBridge:
                 protection = self._protect_open_or_close(
                     event, position, half_closed=bool(event.get("half_closed"))
                 )
+                episode = self._episode_state(episode_id)
+                if not episode.get("bridge_units"):
+                    self._set_episode_state(episode_id, bridge_units=1, units=1)
                 return {
                     "status": "already_open",
                     "quantity": float(position["quantity"]),
@@ -1876,6 +1979,8 @@ class BinanceExecutionBridge:
             side=filled["side"],
             leverage=target_leverage,
             entry_price=filled["avg_px"],
+            bridge_units=1,
+            units=1,
         )
         self._verify_liquidation_safety(event, filled, spec["sl"])
         protection = self._protect_open_or_close(
@@ -1886,6 +1991,142 @@ class BinanceExecutionBridge:
             "quantity": size,
             "filled_quantity": float(filled["quantity"]),
             "target_notional_usdt": float(target_notional),
+            "avg_px": filled.get("avg_px") or order.get("avgPrice"),
+            "liquidation_price": filled.get("liquidation_price"),
+            "protection": protection,
+        }
+
+    def _sync_add(self, event: dict) -> dict:
+        symbol = event["symbol"]
+        episode_id = str(event.get("episode_id") or "")
+        expected_side = event.get("side")
+        if expected_side not in {"buy", "sell"}:
+            raise BinanceBridgeError("加仓方向无效")
+        spec = self._event_spec(event)
+        episode = self._episode_state(episode_id)
+        bridge_units = int(episode.get("bridge_units") or (1 if episode.get("opened") else 0))
+        target_units = int(event.get("units") or (bridge_units + 1))
+        if bridge_units >= target_units:
+            return {
+                "status": "already_added",
+                "units": bridge_units,
+                "note": "该同向加仓已在币安模拟盘同步",
+            }
+        position = self._client.position(symbol)
+        if position is None:
+            raise BinanceBridgeError("同向加仓失败：币安模拟盘当前无持仓")
+        if position["side"] != expected_side:
+            raise BinanceBridgeError(
+                f"本地加仓方向 {expected_side} 与币安持仓方向 {position['side']} 不一致"
+            )
+        recorded_qty = _decimal(episode.get("open_quantity"), "0")
+        before_qty = _decimal(position["quantity"], "0")
+        if recorded_qty > 0 and before_qty > recorded_qty:
+            self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
+            self._set_episode_state(
+                episode_id,
+                opened=True,
+                open_quantity=str(before_qty),
+                bridge_units=target_units,
+                units=target_units,
+                side=position["side"],
+                entry_price=position["avg_px"],
+            )
+            self._verify_liquidation_safety(event, position, spec["sl"])
+            protection = self._protect_open_or_close(
+                event, position, half_closed=bool(event.get("half_closed"))
+            )
+            return {
+                "status": "already_filled_entry",
+                "units": target_units,
+                "filled_quantity": float(before_qty),
+                "avg_px": position["avg_px"],
+                "protection": protection,
+                "note": "币安入场挂单已成交，未重复市价加仓",
+            }
+        self._client.set_cross_margin(symbol)
+        target_leverage = int(self.config["leverage"])
+        self._client.ensure_leverage(symbol, target_leverage)
+        self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
+        latest_position = self._client.position(symbol)
+        if latest_position is not None and latest_position["side"] == expected_side:
+            latest_qty = _decimal(latest_position["quantity"], "0")
+            if recorded_qty > 0 and latest_qty > recorded_qty:
+                self._set_episode_state(
+                    episode_id,
+                    opened=True,
+                    open_quantity=str(latest_qty),
+                    bridge_units=target_units,
+                    units=target_units,
+                    side=latest_position["side"],
+                    entry_price=latest_position["avg_px"],
+                )
+                self._verify_liquidation_safety(event, latest_position, spec["sl"])
+                protection = self._protect_open_or_close(
+                    event, latest_position,
+                    half_closed=bool(event.get("half_closed")),
+                )
+                return {
+                    "status": "already_filled_entry",
+                    "units": target_units,
+                    "filled_quantity": float(latest_qty),
+                    "avg_px": latest_position["avg_px"],
+                    "protection": protection,
+                    "note": "撤掉未成交挂单前已检测到加仓成交，未重复市价加仓",
+                }
+            before_qty = latest_qty
+        price = self._client.price(symbol)
+        quantity, target_notional = self._target_quantity(symbol, price)
+        info = self._instrument(symbol)
+        size = _fmt_qty(quantity, info["step_size"])
+        event["quantity"] = size
+        event["target_notional_usdt"] = float(target_notional)
+        event["price_at_submit"] = price
+        hedge = self._client.is_hedge_mode()
+        position_side = (
+            ("LONG" if expected_side == "buy" else "SHORT") if hedge else None
+        )
+        order = self._submit_and_wait(
+            event, side=expected_side, quantity=size,
+            reduce_only=False, position_side=position_side,
+        )
+        filled = None
+        deadline = time.monotonic() + 3.0
+        while True:
+            filled, _ = self._client.position_snapshot(symbol)
+            if (filled is not None and filled["side"] == expected_side
+                    and _decimal(filled["quantity"], "0") > before_qty):
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        if filled is None:
+            raise BinanceBridgeError("加仓订单成交后币安模拟盘未显示持仓")
+        after_qty = _decimal(filled["quantity"], "0")
+        if after_qty <= before_qty and recorded_qty > 0 and after_qty > recorded_qty:
+            filled = dict(filled, quantity=after_qty)
+        elif after_qty <= before_qty:
+            raise BinanceBridgeError("加仓订单成交后币安模拟盘持仓数量未增加")
+        self._set_episode_state(
+            episode_id,
+            opened=True,
+            open_quantity=str(after_qty),
+            bridge_units=target_units,
+            units=target_units,
+            side=filled["side"],
+            leverage=target_leverage,
+            entry_price=filled["avg_px"],
+        )
+        self._verify_liquidation_safety(event, filled, spec["sl"])
+        protection = self._protect_open_or_close(
+            event, filled, half_closed=bool(event.get("half_closed"))
+        )
+        return {
+            "status": "added",
+            "quantity": size,
+            "filled_quantity": float(after_qty),
+            "target_notional_usdt": float(target_notional),
+            "units": target_units,
             "avg_px": filled.get("avg_px") or order.get("avgPrice"),
             "liquidation_price": filled.get("liquidation_price"),
             "protection": protection,

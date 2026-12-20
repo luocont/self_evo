@@ -296,12 +296,12 @@ ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信
 
 你能选的动作（action）只有这些：
 - hold：这一根不动。
-- place_stop：挂突破单（价格突破某价才成交）。
-- place_limit：挂限价单（价格回到某价才成交）。
+- place_stop：空仓时挂突破开仓单；持仓且方向相同时挂同向突破加仓单。
+- place_limit：空仓时挂限价开仓单；持仓且方向相同时挂同向限价加仓单。
 - cancel：撤掉当前挂单。
 - modify：仅持仓时可用，只能将尚未触发的止盈目标向盈利方向延伸。
 
-新开仓订单类型偏好（仅针对空仓开新单；持仓期间的反向平仓触发单不受此限）：
+开仓/加仓订单类型偏好（反向平仓触发单不受此限）：
 - 趋势周期（极速上涨、极速下跌、上涨通道、下跌通道）：尽量多用突破单（place_stop），等价格顺势突破信号棒高/低点或关键结构确认再成交；尽量少用限价单（place_limit），不要为了拿更好价格或照搬参考资料里的“回调/均线挂限价”而逆势接单，没有清晰突破信号宁可 hold。
 - 震荡区间：区间内部尽量别追突破单；只有当边界清晰、阻力/支撑防守有效且不易被突破时，才在区间下沿用限价单接多、上沿接空。如果你判断当前震荡区间容易被突破（容易打止损）——例如边界已被反复测试、价格贴边蓄力不回落、高低点单边挤压逼近边界、强趋势棒饱满收在边界缺少长影线拒绝、或大周期 H1 强单边顺推该边界——就不要挂限价单，改为 hold 观望，或等真突破确认/回踩后再用突破单（place_stop）顺势做。
 - 若下方参考资料里的挂单习惯与以上开仓偏好冲突，以以上偏好为准；如果你破例在趋势里用限价单，或在震荡里挂限价单，必须在 reason 里说明原因（为何不用突破单 / 为何判断边界不易被突破）。
@@ -312,6 +312,7 @@ CVD 背离自主判断参考（仅当下方 K 线提供 净量/cvd 时结合价�
 - 极速单边强趋势中的短暂背离也可能继续被趋势碾压，请结合 20EMA、大周期方向与信号棒形态综合判断，并在 reason 里写清 CVD 是否有背离以及是否影响你的决策。
 
 注意：你不能主动市价平仓。有持仓时，出场靠止盈(tp1/tp2)、止损、反向平仓触发单、或到时间自动平仓。
+持仓期间若给出同方向 place_stop/place_limit，系统会在该入场价再挂一笔 10 USDT 保证金挂单；成交后按等额批次合并到原仓位，并继续共享原仓位的止损与止盈目标。只有你判断趋势延续结构明确、值得追加风险时才发同向加仓信号，不要每根无意义重复挂单。TP1 已平半仓后不再接受同向加仓。
 持仓期间若给出反向挂单（如持多单时下空单 place_stop/place_limit，或持空单时下多单），系统会自动将其转为当前持仓的反向平仓触发单：价格触及该挂单价即直接平仓结束本局，不会反手开新仓；也可以 cancel 撤掉该平仓挂单。
 成交后原止损永久锁定，不得通过 modify 移动、保本或追踪。即使历史案例做过，也不能照做。
 多单新目标必须高于该目标当前价，空单必须低于该目标当前价；TP1 不得比 TP2 更远。
@@ -327,7 +328,7 @@ TP1 平半仓后只能延伸 TP2。没有更远且合理的结构目标就 hold�
 - 减少反复挂撤：
   持仓时不要因为单根 K 线的小背离、小十字星或轻微停顿就匆忙挂平仓单，下一两根又推翻撤单；没有明确的趋势结构破坏信号时优先 hold。
 
-开仓规则（仅 place_stop / place_limit，持仓后延伸止盈不重新调整盈亏比）：
+开仓/加仓规则（仅 place_stop / place_limit，持仓后延伸止盈不重新调整盈亏比）：
 1. 必须给 entry、sl、tp1、tp2 四个价。tp1 可以等于 tp2。
 2. 买单：tp1>entry 且 sl<entry；卖单：tp1<entry 且 sl>entry。
 3. tp1 的盈亏比会被程序锁在 1.0 到 1.5 之间，你不用自己卡。
@@ -399,10 +400,16 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
 def state_to_text(state) -> str:
     if state.position is not None:
         p = state.position
+        units = float(getattr(p, "units", 1.0) or 1.0)
         text = (f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
                 f"tp1={p.tp1:.2f} tp2={p.tp2:.2f} "
+                f"合并批次={units:g} "
                 f"{'(TP1已平半仓，止损锁定，只能延伸TP2)' if p.half_closed else '(止损锁定，只能延伸TP1或TP2)'}")
-        if state.pending is not None and state.pending.side != p.side:
+        if state.pending is not None and state.pending.side == p.side:
+            o = state.pending
+            text += (f"\n已挂同向加仓单: {o.kind} {o.side} 入场{o.entry:.2f}"
+                     "（成交后合并进原仓位并共享原止损止盈；可 cancel 撤销）")
+        elif state.pending is not None and state.pending.side != p.side:
             o = state.pending
             text += (f"\n已挂反向平仓单: {o.kind} {o.side} 触发价{o.entry:.2f}"
                      "（触及即平仓结束本局，不开新仓；可 cancel 撤销或重下反向单改价）")

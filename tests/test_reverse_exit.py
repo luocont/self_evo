@@ -175,8 +175,8 @@ class ReverseExitTests(unittest.TestCase):
         self.assertEqual(runner2.ep.steps[-1]['extra']['exit'], 97.0)
         self.assertAlmostEqual(runner2.ep.gross_R, 0.6)
 
-    def test_same_side_order_while_in_position_is_ignored(self):
-        # 持多单时再挂多单 -> 不加仓，applied=False
+    def test_same_side_order_while_in_position_merges_equal_units(self):
+        # 持多单时同向突破单触发 -> 等额合并，均价重算，原止损止盈共享
         runner = replay(
             [buy_stop(), E.BarDecision('place_stop', 'buy', 102, 97, 107, 110)],
             [
@@ -186,8 +186,56 @@ class ReverseExitTests(unittest.TestCase):
             ],
         )
         step = runner.ep.steps[3]
-        self.assertFalse(step['extra']['applied'])
+        self.assertTrue(step['extra']['applied'])
         self.assertFalse(step['extra']['reverse_exit'])
+        self.assertIsNone(runner.state.pending)
+        pos = runner.state.position
+        self.assertEqual(pos.units, 2.0)
+        self.assertAlmostEqual(pos.entry, 101.0)
+        self.assertEqual((pos.sl, pos.tp1, pos.tp2), (95.0, 105.0, 108.0))
+        self.assertAlmostEqual(runner.state.risk, 6.0)
+
+    def test_merged_add_keeps_shared_targets_and_scales_r_correctly(self):
+        runner = replay(
+            [buy_stop(), E.BarDecision('place_stop', 'buy', 102, 97, 107, 110)],
+            [
+                (99, 101, 98.5, 100),
+                (100, 101, 99, 100.5),
+                (100.5, 103, 99, 102),
+                (102, 106, 100, 105.5),
+                (105.5, 109, 104, 108),
+            ],
+        )
+        self.assertEqual(runner.ep.outcome, '止盈')
+        self.assertEqual(runner.ep.steps[-1]['extra']['exit'], 108.0)
+        self.assertTrue(runner.ep.steps[-1]['extra']['half_closed'])
+        self.assertAlmostEqual(runner.ep.gross_R, 11.0 / 12.0)
+        self.assertAlmostEqual(runner.ep.net_R, 11.0 / 12.0)
+
+    def test_add_is_rejected_after_tp1_half_closed(self):
+        state = E.EpisodeState(
+            position=E.Position(
+                'buy', 100, 95, 105, 108,
+                half_closed=True, initial_risk=5,
+            ),
+            risk=5,
+        )
+        dec = E.BarDecision('place_stop', 'buy', 106, 101, 110, 115, reason='继续走强')
+        E._apply_decision(dec, state)
+        self.assertIsNone(state.pending)
+        self.assertIn('不再同向加仓', dec.reason)
+
+    def test_tp1_clears_unfilled_same_side_add(self):
+        runner = replay(
+            [buy_stop(), E.BarDecision('place_stop', 'buy', 102, 97, 107, 110)],
+            [
+                (99, 101, 98.5, 100),
+                (100, 101, 99, 100.5),
+                (100, 106, 100, 105.5),
+            ],
+        )
+        self.assertTrue(runner.state.position.half_closed)
+        self.assertEqual(runner.state.position.units, 1.0)
         self.assertIsNone(runner.state.pending)
 
     def test_cancel_clears_reverse_exit_order(self):
@@ -214,6 +262,19 @@ class ReverseExitTests(unittest.TestCase):
         txt = P.state_to_text(st)
         self.assertIn('持仓: buy', txt)
         self.assertIn('已挂反向平仓单: stop sell 触发价3691.50', txt)
+
+    def test_state_to_text_shows_same_side_add_and_units(self):
+        st = E.EpisodeState(
+            pending=E.Order('stop', 'buy', 3702.0, 3678.5, 3715.0, 3750.0),
+            position=E.Position(
+                'buy', 3695.1, 3678.5, 3715.0, 3750.0,
+                initial_risk=16.6, units=2.0,
+            ),
+            risk=15.1,
+        )
+        txt = P.state_to_text(st)
+        self.assertIn('合并批次=2', txt)
+        self.assertIn('已挂同向加仓单: stop buy 入场3702.00', txt)
 
     def test_feishu_notifies_on_reverse_exit_order_half_exit_and_full_close(self):
         sent = []

@@ -793,6 +793,9 @@
   }
   function actBadge(st) {
     const a = st.action;
+    if (st.add && a === "filled") {
+      return `<span class="badge b-fill">同向加仓成交 · ${Number(st.units || 1)} 批</span>`;
+    }
     if (st.reverse_exit) {
       const kind = a === "place_stop" ? "突破" : "限价";
       return `<span class="badge b-order">${st.manual ? '手动 · ' : ''}反向平仓(${kind})</span>`;
@@ -1053,7 +1056,9 @@
         <div><span>TP1</span><b class="c-tp">${fx(p.tp1)}</b></div>
         <div><span>TP2</span><b class="c-tp">${fx(p.tp2)}</b></div>
         <div><span>每 R 风险</span><b>${fx(p.risk)}</b></div>
+        <div><span>合并批次</span><b>${Number(p.units || 1)} 批</b></div>
         <div><span>半仓</span><b>${p.half_closed ? "TP1 已平一半" : "未平"}</b></div>
+        ${(o && o.side === p.side && o.entry) ? `<div><span>同向加仓挂单</span><b class="c-entry">${fx(o.entry)} (${o.kind === "stop" ? "突破" : "限价"})</b></div>` : ""}
         ${(o && o.side !== p.side && o.entry) ? `<div><span>反向平仓</span><b class="c-sl">${fx(o.entry)} (${o.kind === "stop" ? "突破" : "限价"})</b></div>` : ""}</div>
         <div class="muted small">止盈止损及反向平仓触价即实时结算（不等收盘）；TP1 平一半，剩半仓用原止损扛到 TP2。</div></div>`;
     } else if (o) {

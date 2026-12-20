@@ -167,7 +167,8 @@ def _after_text(steps: list, idx: int, j: int, ep: dict) -> str:
             parts = [f"{nm}{d[key]}" for nm, key in (("止损", "sl"), ("tp1=", "tp1"), ("tp2=", "tp2")) if d.get(key)]
             items.append(f"第{k}根改单({' '.join(parts)})")
         elif a == "filled":
-            items.append(f"第{k}根成交@{ex.get('filled_at')}")
+            label = "同向加仓成交" if ex.get("add") else "成交"
+            items.append(f"第{k}根{label}@{ex.get('filled_at')}")
         elif a == "auto_exit":
             half = "(tp1已平半仓)" if ex.get("half_closed") else ""
             items.append(f"第{k}根{ex.get('outcome', '出场')}@{ex.get('exit')}{half}")

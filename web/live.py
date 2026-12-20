@@ -92,16 +92,24 @@ def _send_feishu_order(url: str, symbol: str, interval: str, order, reason: str,
                                                 previous_order=previous_order))
 
 
-def _format_feishu_fill(symbol: str, interval: str, position, order_kind: str = "") -> str:
+def _format_feishu_fill(symbol: str, interval: str, position, order_kind: str = "",
+                        *, is_add: bool = False) -> str:
     side = "多单" if position.side == "buy" else "空单"
     kind = "（突破单）" if order_kind == "stop" else ("（限价单）" if order_kind == "limit" else "")
-    return (f"【模拟挂单成交】{symbol} · {interval} · {side}{kind}\n"
-            f"成交入场：{position.entry} | 止损：{position.sl}\n"
-            f"止盈 1：{position.tp1} | 止盈 2：{position.tp2}")
+    title = "【模拟同向加仓成交】" if is_add else "【模拟挂单成交】"
+    units = float(getattr(position, "units", 1.0) or 1.0)
+    units_text = f"\n合并批次：{units:g}" if is_add else ""
+    entry_label = "合并入场" if is_add else "成交入场"
+    return (f"{title}{symbol} · {interval} · {side}{kind}\n"
+            f"{entry_label}：{position.entry} | 止损：{position.sl}\n"
+            f"止盈 1：{position.tp1} | 止盈 2：{position.tp2}{units_text}")
 
 
-def _send_feishu_fill(url: str, symbol: str, interval: str, position, order_kind: str = ""):
-    _send_feishu_text(url, _format_feishu_fill(symbol, interval, position, order_kind))
+def _send_feishu_fill(url: str, symbol: str, interval: str, position,
+                      order_kind: str = "", *, is_add: bool = False):
+    _send_feishu_text(url, _format_feishu_fill(
+        symbol, interval, position, order_kind, is_add=is_add
+    ))
 
 
 def _format_feishu_modify(symbol: str, interval: str, previous_position, position, reason: str = "") -> str:
@@ -826,11 +834,18 @@ class LiveEngine:
 
     def _build_fill_msg(self, previous_position, previous_order=None) -> str | None:
         r = self.runner
-        if r is None or previous_position is not None or r.state.position is None:
+        if r is None or r.state.position is None:
             return None
+        added = False
+        if previous_position is not None:
+            added = (float(getattr(r.state.position, "units", 1.0) or 1.0)
+                     > float(getattr(previous_position, "units", 1.0) or 1.0))
+            if not added:
+                return None
         order_kind = previous_order.kind if previous_order is not None else ""
         return _format_feishu_fill(
-            self.symbol, self.interval, dataclasses.replace(r.state.position), order_kind
+            self.symbol, self.interval, dataclasses.replace(r.state.position),
+            order_kind, is_add=added,
         )
 
     def _build_modify_msg(self, previous_position) -> str | None:
@@ -890,22 +905,35 @@ class LiveEngine:
         if bin_symbol is None or r is None or r.ep is None:
             return
         pos = r.state.position
-        pending = r.state.pending if pos is None else None
+        current_pending = r.state.pending
+        pending = current_pending
+        if pending is not None and pos is not None:
+            if pending.side != pos.side or pos.half_closed:
+                pending = None
         eid = r.ep.episode_id
         had = previous_position is not None
         has = pos is not None
         opened = not had and has
+        prev_units = float(getattr(previous_position, "units", 1.0) or 1.0) if had else 0.0
+        pos_units = float(getattr(pos, "units", 1.0) or 1.0) if has else 0.0
+        units_added = had and has and pos_units > prev_units + 1e-9
+        pending_units = int(round(pos_units + 1.0)) if (pending is not None and has) else None
         if pending is not None:
             BNB.BRIDGE.enqueue(
                 "entry", eid, side=pending.side, symbol=bin_symbol,
                 price=self.price, entry=pending.entry, kind=pending.kind,
                 sl=pending.sl, tp1=pending.tp1, tp2=pending.tp2,
+                units=pending_units,
             )
-        elif previous_order is not None and not has and not opened:
+        elif (previous_order is not None and pending is None
+              and not opened and not units_added
+              and (not has or previous_order.side == pos.side)):
+            cancel_units = int(round(pos_units + 1.0)) if has else None
             BNB.BRIDGE.enqueue(
                 "cancel_entry", eid, side=previous_order.side, symbol=bin_symbol,
                 price=self.price, entry=previous_order.entry, kind=previous_order.kind,
                 sl=previous_order.sl, tp1=previous_order.tp1, tp2=previous_order.tp2,
+                units=cancel_units,
             )
         if opened:
             BNB.BRIDGE.enqueue(
@@ -913,6 +941,19 @@ class LiveEngine:
                 sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
                 half_closed=bool(pos.half_closed),
             )
+            for unit in range(2, int(round(pos_units)) + 1):
+                BNB.BRIDGE.enqueue(
+                    "add", eid, side=pos.side, symbol=bin_symbol, price=self.price,
+                    sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                    half_closed=bool(pos.half_closed), units=unit,
+                )
+        elif units_added:
+            for unit in range(int(round(prev_units)) + 1, int(round(pos_units)) + 1):
+                BNB.BRIDGE.enqueue(
+                    "add", eid, side=pos.side, symbol=bin_symbol, price=self.price,
+                    sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                    half_closed=bool(pos.half_closed), units=unit,
+                )
         half_event = (
             has and pos.half_closed and (not had or not previous_position.half_closed)
         )
@@ -1048,10 +1089,23 @@ class LiveEngine:
                 allow_exit_order = not (ow is not None and ow['time'] == fm_t and ow.get('bar') is None)
                 changed = r.check_live_exit(last_idx, exit_bar, allow_exit_order=allow_exit_order)
                 if not changed:
-                    return False
-                if r.done:
-                    self._intrabar_fill = None
-                    self._order_window = None
+                    if (st.pending is not None
+                            and st.pending.side == st.position.side
+                            and not st.position.half_closed):
+                        if ow is not None and ow['time'] == fm_t:
+                            fill_bar = dict(ow['bar']) if ow.get('bar') is not None else None
+                        else:
+                            fill_bar = fm
+                        if fill_bar is not None:
+                            changed = r.fill_live_pending(last_idx, fill_bar)
+                            if changed:
+                                self._order_window = None
+                    if not changed:
+                        return False
+                else:
+                    if r.done:
+                        self._intrabar_fill = None
+                        self._order_window = None
                 self._save_active()
         if changed:
             self._notify_step_events(
@@ -1597,8 +1651,7 @@ class LiveEngine:
         if st is None:
             return None, None, False
         if st.position:
-            pend = (dataclasses.asdict(st.pending)
-                    if (st.pending is not None and st.pending.side != st.position.side) else None)
+            pend = dataclasses.asdict(st.pending) if st.pending is not None else None
             return _pos(st.position, self.price, st.risk), pend, False
         if st.pending is None:
             return None, None, False
@@ -1740,6 +1793,7 @@ def _compact(s: dict, eid: str) -> dict:
             "manual": ex.get('manual', False), "applied": ex.get('applied'),
             "reverse_exit": bool(ex.get("reverse_exit")), "offline": ex.get('offline', False),
             "intrabar": bool(ex.get("intrabar")), "settled_at": ex.get("settled_at"),
+            "add": bool(ex.get("add")), "units": (s.get("position") or {}).get("units"),
             "entry": d.get("entry"), "sl": d.get("sl"), "tp1": d.get("tp1"), "tp2": d.get("tp2"),
             "cycle": d.get("cycle"), "reason": d.get("reason", ""), "t": s.get("t"), "ep": eid,
             "filled_at": ex.get("filled_at"), "exit": ex.get("exit"), "outcome": ex.get("outcome")}
