@@ -613,19 +613,76 @@ class EpisodeRunner:
                               "count": self.rezone_count, "t": bar_time})
 
     # ---------- 喂一根已收盘 K 线 ----------
+    def _replan_after_skip(self, df: pd.DataFrame, j: int):
+        warmup = df.iloc[j + 1 - C.WARMUP_BARS:j + 1].reset_index(drop=True)
+        self.plan = self.decider.plan(warmup)
+        self._after_plan(df, j)
+
+    def _skip_shock_reason(self, bar, atr: float) -> str:
+        """跳过期间检测剧烈波动；返回非空字符串表示应提前重判。"""
+        if not self.plan or not math.isfinite(atr) or atr <= 0:
+            return ""
+        try:
+            high = float(bar["high"])
+            low = float(bar["low"])
+            close = float(bar["close"])
+        except (KeyError, TypeError, ValueError):
+            return ""
+        if not all(math.isfinite(v) for v in (high, low, close)):
+            return ""
+        limit = C.SKIP_SHOCK_ATR * atr
+        bar_range = high - low
+        if bar_range > limit:
+            return (
+                f"跳过期间单根振幅 {bar_range:.4g} 超过 {C.SKIP_SHOCK_ATR:g}×ATR"
+                f"（{limit:.4g}），提前结束跳过并重新判断。"
+            )
+        try:
+            upper = float(self.plan.upper)
+            lower = float(self.plan.lower)
+        except (TypeError, ValueError):
+            return ""
+        if math.isfinite(upper) and close > upper + limit:
+            return (
+                f"跳过期间收盘 {close:g} 上破原阻力 {upper:g} 超过 "
+                f"{C.SKIP_SHOCK_ATR:g}×ATR（{limit:.4g}），提前结束跳过并重新判断。"
+            )
+        if math.isfinite(lower) and close < lower - limit:
+            return (
+                f"跳过期间收盘 {close:g} 下破原支撑 {lower:g} 超过 "
+                f"{C.SKIP_SHOCK_ATR:g}×ATR（{limit:.4g}），提前结束跳过并重新判断。"
+            )
+        return ""
+
     def feed(self, df: pd.DataFrame, j: int, *, execution_bar=None, passive=False,
              already_filled: bool = False) -> bool:
         if self.done:
             return True
-        # 跳过中：只数根数，数满就重新判
+        # 跳过中：正常只数根数；遇到剧烈波动则提前结束跳过并重新判断。
         if self.skip_left > 0:
+            row = df.iloc[j]
+            try:
+                atr = float(row["atr"])
+            except (KeyError, TypeError, ValueError):
+                atr = float("nan")
+            shock_reason = self._skip_shock_reason(row, atr)
             self.skip_left -= 1
-            if self.skip_left == 0 and passive:
-                self.skip_left = 1  # 恢复在线后再重新规划
-            elif self.skip_left == 0:
-                warmup = df.iloc[j + 1 - C.WARMUP_BARS:j + 1].reset_index(drop=True)
-                self.plan = self.decider.plan(warmup)
-                self._after_plan(df, j)
+            if shock_reason:
+                self.skip_events.append({
+                    "event": "skip_interrupt", "n": 0, "t": int(row["time"]),
+                    "reason": shock_reason,
+                })
+                if passive:
+                    self.skip_left = 1  # 恢复在线后再重新规划
+                else:
+                    self.skip_left = 0
+                    self._replan_after_skip(df, j)
+                return self.done
+            if self.skip_left == 0:
+                if passive:
+                    self.skip_left = 1  # 恢复在线后再重新规划
+                else:
+                    self._replan_after_skip(df, j)
             return self.done
         if not self.active:
             return self.done

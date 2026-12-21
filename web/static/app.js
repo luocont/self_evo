@@ -15,7 +15,7 @@
                         "下跌通道": "#f87171", "震荡区间": "#a78bfa" };
   const ACT = { hold: "不动", place_stop: "挂突破单", place_limit: "挂限价单", cancel: "撤单",
                 modify: "延伸止盈", close: "平仓", filled: "成交", tp1_partial: "TP1平半仓", auto_exit: "出场" };
-  const EVT = { init_zone: "给出区间", rezone: "换区间", skip: "跳过" };
+  const EVT = { init_zone: "给出区间", rezone: "换区间", skip: "跳过", skip_interrupt: "波动打断" };
 
   const pad = n => String(n).padStart(2, "0");
   const fmtCountdown = sec => {
@@ -1310,7 +1310,9 @@
     let line, detail = "";
     if (st.kind === "event") {
       line = `<span class="badge b-ev">${EVT[st.event] || st.event}</span>` +
-        (st.event === "skip" ? `跳过 ${st.n} 根` : `${cycleChip(st.cycle)} 阻力 ${fx(st.upper)} · 支撑 ${fx(st.lower)}`);
+        (st.event === "skip" ? `跳过 ${st.n} 根`
+          : st.event === "skip_interrupt" ? "单根振幅或区间突破超过 2×ATR"
+          : `${cycleChip(st.cycle)} 阻力 ${fx(st.upper)} · 支撑 ${fx(st.lower)}`);
       detail = st.reason ? `<div class="reason">${esc(st.reason)}</div>` : "";
     } else {
       line = actBadge(st);
