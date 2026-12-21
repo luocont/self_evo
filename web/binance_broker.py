@@ -2128,13 +2128,13 @@ class BinanceExecutionBridge:
                 if status in {"NEW", "TRIGGERED", "PARTIALLY_FILLED",
                               "FINISHED", "FILLED"}:
                     return status
-        expected = expected_side.upper()
+        expected = (expected_side or "").upper()
         for row in self._bridge_orders(symbol):
             row_clid = str(row.get("clientOrderId") or "")
             if not row_clid.startswith("bntE"):
                 continue
             row_side = str(row.get("side") or "").upper()
-            if row_side and row_side != expected:
+            if expected and row_side and row_side != expected:
                 continue
             status = str(row.get("algoStatus") or row.get("status") or "").upper()
             if status in {"NEW", "TRIGGERED", "PARTIALLY_FILLED"}:
@@ -2282,6 +2282,17 @@ class BinanceExecutionBridge:
         episode_id = str(event.get("episode_id") or "")
         position, _ = self._client.position_snapshot(symbol)
         if position is None:
+            episode = self._episode_state(episode_id)
+            if not episode.get("flat"):
+                entry_status = self._pending_entry_status(
+                    symbol, episode, str(event.get("side") or "")
+                )
+                if entry_status:
+                    return {
+                        "status": "pending_fill",
+                        "entry_order_status": entry_status,
+                        "note": "币安入场挂单尚未成交，等待成交后更新保护单",
+                    }
             self._client.cancel_bridge_orders(symbol)
             self._set_episode_state(episode_id, flat=True, protection=None)
             return {"status": "already_flat", "note": "币安模拟盘当前无持仓"}
@@ -2313,6 +2324,17 @@ class BinanceExecutionBridge:
         episode_id = str(event.get("episode_id") or "")
         position, _ = self._client.position_snapshot(symbol)
         if position is None:
+            episode = self._episode_state(episode_id)
+            if not episode.get("flat"):
+                entry_status = self._pending_entry_status(
+                    symbol, episode, str(event.get("side") or "")
+                )
+                if entry_status:
+                    return {
+                        "status": "pending_fill",
+                        "entry_order_status": entry_status,
+                        "note": "币安入场挂单尚未成交，等待成交后再处理半仓",
+                    }
             self._client.cancel_bridge_orders(symbol)
             self._set_episode_state(episode_id, flat=True, protection=None)
             return {"status": "already_flat", "note": "币安模拟盘当前无持仓"}
