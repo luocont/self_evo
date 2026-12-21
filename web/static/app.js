@@ -167,6 +167,8 @@
         ? "点击隐藏经验卡来源时间段；悬停 K 线可查看覆盖该时段的经验卡"
         : "点击显示经验卡来源时间段";
     }
+    const setting = $("setCardRanges");
+    if (setting && setting.checked !== showCardRanges) setting.checked = showCardRanges;
     if (!showCardRanges) {
       hoveredCardIds.clear();
       const tip = $("cardRangeTip");
@@ -1636,7 +1638,12 @@
         <div class="set-row"><label>副图显示</label>
           <select class="sel w" id="setSub">
             <option value="vol">成交量</option><option value="htf">大周期 K 线</option></select></div>
-        <div class="set-hint">主图下面那一格。默认成交量；也可以换成大周期（${CFG.high_interval}）K 线看大方向。只改显示，不影响 AI。</div></div>
+        <div class="set-hint">主图下面那一格。默认成交量；也可以换成大周期（${CFG.high_interval}）K 线看大方向。只改显示，不影响 AI。</div>
+        <div class="settings-item">
+          <div class="set-row"><label for="setCardRanges">经验卡区间</label>
+            <label class="switch"><input type="checkbox" id="setCardRanges" aria-describedby="setCardRangesHint" ${showCardRanges ? "checked" : ""}><span class="slider"></span></label></div>
+          <div class="set-hint" id="setCardRangesHint">主图叠加当前市场经验卡的来源样本区间，并标出决策后的后续区间；悬停 K 线查看卡片详情，点击图例也可切换。</div>
+        </div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上叠加</span><span class="muted small">仅币安可用</span></div>
         <div class="settings-item">
@@ -1742,6 +1749,11 @@
     $("setSub").onchange = () => {
       subMode = $("setSub").value === "htf" ? "htf" : "vol";
       localStorage.setItem(displayKey("subMode"), subMode); applySubMode();
+    };
+    $("setCardRanges").onchange = () => {
+      showCardRanges = $("setCardRanges").checked;
+      localStorage.setItem(displayKey("showCardRanges"), showCardRanges ? "1" : "0");
+      syncCardRangeUI();
     };
     $("setHeat").onchange = () => {
       showHeat = $("setHeat").checked; localStorage.setItem(displayKey("showHeat"), showHeat ? "1" : "0"); applyHeatToggle();
