@@ -144,7 +144,10 @@ class MarketManager:
     def _apply_shared(self, e):
         with e.lock:
             for key, attr in _SHARED.items():
-                setattr(e, attr, self.shared[key])
+                value = self.shared[key]
+                if key in ('orderflow', 'heat_ai') and e.source not in live._BINANCE_SOURCES:
+                    value = False
+                setattr(e, attr, value)
             if e.runner is not None:
                 e.runner.allow_same_side_add = e.pyramid_add_enabled
 
@@ -245,6 +248,15 @@ class MarketManager:
                                     raise ValueError('币安行情暂时不可用') from None
                             except Exception:
                                 raise ValueError(f'行情不可用或未找到品种：{sym}') from None
+                if additions and source == 'cn_futures':
+                    for sym in dict.fromkeys(item[1] for item in additions):
+                        if sym not in live._presets(source):
+                            try:
+                                live._FEEDS[source].price(sym)
+                            except live._FEEDS[source].FeedUnavailable:
+                                raise ValueError('国内期货行情暂时不可用') from None
+                            except Exception:
+                                raise ValueError(f'国内期货行情不可用或未找到合约：{sym}') from None
             except ValueError as exc:
                 return self.list_markets(ok=False, error=str(exc))
             new = {f'm{self.next_id + i}': self._make(f'm{self.next_id + i}', key)

@@ -149,6 +149,7 @@ web/            实战看盘
   server.py       FastAPI，只绑 127.0.0.1:8777
   live.py         LiveEngine：行情轮询线程 + AI 决策线程 + SSE 流式 + 配置读写 + 落盘（_finalize / _check_labels）
   binance_feed.py K 线 / 价格；orderflow.py 订单流 + 期权；heat.py 挂单热力图 + 成交量分布
+  cn_futures_feed.py 国内期货实时报价与分钟/日 K 线（新浪财经公开行情）
   static/         index.html、app.js、style.css、bg.js、vendor/lightweight-charts 4.2.3
 viz/            回测回放器（serve.py + replay.html）
 knowledge/      seed/ cards/ cards_live/
@@ -164,6 +165,11 @@ episodes/       回测局 97 个；episodes_live/ 实盘局（目前 0 个，端
 
 ## 实战看盘
 
+- **国内期货（默认）**：使用新浪财经公开行情接口，国内网络直连，无需 API Key 或代理。预设 `RB0`（螺纹主连）、`AU0`（沪金）、`AG0`（沪银）、`CU0`（沪铜）、`I0`（铁矿）、`M0`（豆粕）、`SR0`（白糖）、`CF0`（棉花）、`IF0`（沪深300）、`IC0`（中证500）、`T0`（十债）、`SC0`（原油）、`SI0`（工业硅）、`LC0`（碳酸锂）；也可填写 `RB2705` 等具体合约，或 `SHFE:RB0` / `CFFEX.IF0`。
+- **国内期货周期**：`1m / 5m / 15m / 30m / 1h / 2h / 4h / 1d`，大周期自动配对。行情线程约每 1.5 秒轮询，只把**已经收盘**的主周期和大周期 K 线交给 AI；正在走的那根 `forming` 仅用于前端画图、展示实时价和盘中触价模拟。若上游暂未返回当前未收盘 K 线，程序会用新鲜实时报价合成并持续更新它，不会让 AI 提前读取未收盘数据。
+- **AI 自动处理**：`LiveEngine` 调用原有 `AIDecider + EpisodeRunner`。开局先看至少 200 根历史 K 线生成计划；之后每根主周期 K 线收盘自动判断 `hold / place_stop / place_limit / cancel / modify / close`，再由模拟引擎处理成交、止盈止损和超时退出。模型地址、Key、提示词辅助与经验卡机制继续沿用设置页配置。
+- **执行边界**：这里接入的是公开行情和项目内**模拟决策/模拟持仓**，不会向期货公司或交易所发送真实订单。若未来要实盘下单，必须另接有资质的期货公司交易网关并单独做风控、鉴权和对账。
+- **数据说明**：新浪接口是便捷的公开行情源，不等同于交易所授权的低延迟柜台行情，没有可用性 SLA；生产用途应换成期货公司或持牌行情商的授权源。商品期货和中金所报价字段均已适配，休市时保留最后收盘快照。`2h/4h` 优先使用上游原生周期。
 - 币安 USDⓈ-M 公开接口，无需 key。预设 XAUUSDT/XAGUSDT/BTCUSDT/ETHUSDT/SOLUSDT，也可手填（程序核对合约存在）。周期 5m/15m/30m/1h/4h，大周期自动配。
 - 页面：顶栏品种+周期+价格+AI 状态+收盘倒计时；M15 主图 + H1 小图 + 右栏（决策/持仓/时间线/设置）。切换品种/周期只在设置页做。不显示战绩、今日 R、MT5 灯。
 - 两个 AI 辅助开关（独立）：**订单流/期权辅助**（持仓量变化、主动买卖量、多空占比、期权墙、Max Pain、Put/Call、IV；期权接口用 `underlyingAsset=XAU`）；**热力图/成交量辅助**（挂单墙、现价±1ATR 挂单量比、成交量分布 POC/价值区）。原则：只给数字和中性描述、不下结论，取不到的部分自动跳过。
@@ -171,6 +177,8 @@ episodes/       回测局 97 个；episodes_live/ 实盘局（目前 0 个，端
 - 存盘（重启不丢，均在 .gitignore）：设置值 `web/.live_settings.json`；热力图分钟桶 `web/.heat_cache.jsonl`（保留 48 小时）；模型自定义 `web/.model_cfg.json`。
 
 接口：`/api/state`（1s 轮询）、`/api/bars`、`/api/heat?since=`、`/api/trace`（最近一次发给 AI 的全文）、`/api/stream`（SSE）、`/api/config`（GET/POST）、`/api/toggle`、`/api/switch`、`/replay/`。
+
+已有部署若保存过旧数据源设置，启动时会优先恢复旧设置：打开页面 → 设置 → 数据源选“国内期货” → 填 `RB0`（或其它合约）→ 选周期并切换即可。新部署没有旧设置时默认就是 `国内期货 / RB0 / 15m`。国内期货不启用币安专属的订单流、期权和挂单热力图辅助，其余 AI 决策与经验卡流程不变。
 
 ## 运行
 

@@ -669,12 +669,12 @@
   /* ---------------- 状态 ---------------- */
   let lastPrice = null, S = null;
   const isBinanceSource = source => source === "binance_spot" || source === "binance";
-  const marketLabels = { binance_spot: "BINANCE · SPOT", binance: "BINANCE · PERP", mt5: "METATRADER 5", tradingview: "TRADINGVIEW" };
+  const marketLabels = { cn_futures: "CN FUTURES · 国内期货", binance_spot: "BINANCE · SPOT", binance: "BINANCE · PERP", mt5: "METATRADER 5", tradingview: "TRADINGVIEW" };
   let notifiedFeedFailure = "";
   const feedDialog = $("feedUnavailableDialog");
   const spotFallback = $("fallbackToSpot");
   const marketDialog = $('marketDialog');
-  const sourceNames = { binance_spot: '币安现货', binance: '币安合约', tradingview: 'TradingView', mt5: 'MT5' };
+  const sourceNames = { cn_futures: '国内期货', binance_spot: '币安现货', binance: '币安合约', tradingview: 'TradingView', mt5: 'MT5' };
   const marketKey = s => JSON.stringify([s.source, s.symbol, s.interval]);
 
   function resetView(id) {
@@ -804,7 +804,10 @@
   }
   function updateEstimate() {
     const {source, symbols, intervals} = batchValues();
-    $('marketSymbols').placeholder = source === 'mt5' ? 'XAUUSD EURUSD' : source === 'tradingview' ? 'OANDA:XAUUSD, NASDAQ:AAPL' : 'BTCUSDT, ETHUSDT';
+    $('marketSymbols').placeholder = source === 'mt5' ? 'XAUUSD EURUSD'
+      : source === 'tradingview' ? 'OANDA:XAUUSD, NASDAQ:AAPL'
+      : source === 'cn_futures' ? 'RB0, AU0, IF0, SC0'
+      : 'BTCUSDT, ETHUSDT';
     const slots = marketData.max_markets - marketData.markets.length;
     $('marketEstimate').textContent = `${symbols.length} 个品种 × ${intervals.length} 个周期 · 剩余 ${slots} 个名额。重复组合会跳过，添加后显示首个新市场。`;
   }
@@ -1070,7 +1073,7 @@
   function renderBinance(x) {
     const host = $("binanceStatus");
     if (!host) return;
-    if (!x || (!x.active && !x.configured)) { host.innerHTML = ""; return; }
+    if (!S || !isBinanceSource(S.source) || !x || (!x.active && !x.configured)) { host.innerHTML = ""; return; }
     const online = x.active && x.connected;
     const badge = !x.active ? '<span class="badge b-hold">未启用</span>'
       : online ? '<span class="badge b-buy">已连接</span>'
@@ -1525,12 +1528,15 @@
     const isBinance = isBinanceSource(CFG.source);
     const isFutures = CFG.source === "binance";
     const isMT5 = CFG.source === "mt5";
+    const isCN = CFG.source === "cn_futures";
     const sourceHint = isFutures ? "币安合约（U 本位永续）公开行情，无需 API Key。"
       : isBinance ? "默认使用币安官方现货公共行情端点直连，无需 API Key 或代理。"
       : isMT5 ? "MT5 读取本机已登录的终端；取不到行情时不会回退到币安。"
+      : isCN ? "国内期货公开行情（新浪财经）：实时报价 + 分钟 K 线，无需 API Key 或代理。期货有日盘/夜盘，休市时显示最后收盘数据。"
       : "TradingView 使用匿名行情，需安装 tvDatafeed。部分品种可能延迟或不可用。";
     const symbolHint = isBinance ? `输入币安${isFutures ? "合约" : "现货"}代码（如 ${isFutures ? "XRPUSDT" : "XAUTUSDT"}）。`
       : isMT5 ? "可填 XAUUSD 自动匹配经纪商后缀；多个匹配时请填完整名称，如 XAUUSD.E。"
+      : isCN ? "输入新浪国内期货代码（如 RB0 螺纹主连、AU0 沪金主连、IF0 沪深300主连，或具体合约 RB2705）；也可写 SHFE:RB0。"
       : "按 交易所:品种 输入，如 OANDA:XAUUSD 或 NASDAQ:AAPL。";
     const auxDisabled = isBinance ? "" : "disabled";
     const assistSwitch = (id, name, checked, available, restriction) => available

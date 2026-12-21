@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 import httpx
 import pandas as pd
+from sim import config as C
 from sim import data as D
 
 BASE = "https://fapi.binance.com"
@@ -83,8 +84,8 @@ def add_indicators(df: pd.DataFrame, interval: str) -> pd.DataFrame:
     df = df.sort_values("time").drop_duplicates("time").reset_index(drop=True)
     df["atr"] = D._atr(df, 14)
     df["ema20"] = D._ema(df["close"], 20)
-    if interval == "1h":
-        df["close_time"] = df["time"] + 3600
+    if interval in C.TF_SECONDS:
+        df["close_time"] = df["time"] + C.TF_SECONDS[interval]
     return df
 
 

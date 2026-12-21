@@ -28,6 +28,7 @@ from sim.ai_decider import AIDecider
 from sim.chart_data import _chart_data
 from . import binance_feed as F
 from . import binance_spot as SPOT
+from . import cn_futures_feed as CN
 from . import heat as HEAT
 from . import mt5_feed as MT5
 from . import tradingview_feed as TV
@@ -189,11 +190,11 @@ def load_settings(path: Path | None = SETTINGS_FILE) -> dict:
 
 
 DEFAULT_SOURCE = "binance_spot"
-DEFAULT_MARKET_SOURCE = DEFAULT_SOURCE  # 新部署默认币安现货 XAUTUSDT，已有设置优先。
-SOURCES = [(DEFAULT_SOURCE, "币安现货"), ("binance", "币安合约"), ("mt5", "MetaTrader 5 (MT5)"),
-           ("tradingview", "TradingView")]
+DEFAULT_MARKET_SOURCE = "cn_futures"  # 新部署默认国内期货，已有设置优先。
+SOURCES = [("cn_futures", "国内期货"), (DEFAULT_SOURCE, "币安现货"), ("binance", "币安合约"),
+           ("mt5", "MetaTrader 5 (MT5)"), ("tradingview", "TradingView")]
 _SOURCE_NAMES = dict(SOURCES)
-_FEEDS = {DEFAULT_SOURCE: SPOT, "binance": F, "mt5": MT5, "tradingview": TV}
+_FEEDS = {"cn_futures": CN, DEFAULT_SOURCE: SPOT, "binance": F, "mt5": MT5, "tradingview": TV}
 _BINANCE_SOURCES = {DEFAULT_SOURCE, "binance"}
 _BINANCE_EXECUTION_SYMBOLS = {"SOLUSDT": "SOLUSDT"}
 
@@ -205,6 +206,8 @@ def _normalize_symbol(symbol: str, source: str) -> str | None:
     if source in _BINANCE_SOURCES:
         symbol = symbol.upper()
         pattern = r"[A-Z0-9]{3,20}"
+    elif source == "cn_futures":
+        return CN.normalize_symbol(symbol)
     else:
         pattern = r"[A-Za-z0-9_.#&+/-]{1,64}"
     return symbol if re.fullmatch(pattern, symbol) else None
@@ -274,6 +277,9 @@ class LiveEngine:
         self.pyramid_add_enabled = True         # 默认开启持仓期间同向加仓
         self.feishu_webhook_url = ""
         self._restore_settings()                # 读回上次设置页存的值（没有就用默认）
+        if self.source == "cn_futures":
+            self.orderflow_on = False
+            self.heat_ai_on = False
         prefix = f'.heat_{instance_id}' if instance_id else '.heat'
         if instance_id and heat_cache:
             heat_cache = heat_cache.with_name(f'{prefix}_cache.jsonl')
@@ -711,6 +717,7 @@ class LiveEngine:
                     self.error = f"{name}行情获取失败：{e}"
                     self.connectivity_failed = (
                         (self.source == "binance" and isinstance(e, F.FeedUnavailable))
+                        or (self.source == "cn_futures" and isinstance(e, CN.FeedUnavailable))
                         or (self.source == "tradingview" and isinstance(e, TV.FeedUnavailable))
                     )
             delay = 15 if self.source == "tradingview" else (5 if self.m15 is None else POLL_SEC)
@@ -1415,6 +1422,13 @@ class LiveEngine:
                 sym = MT5.cached_symbol(sym)
             except ValueError as exc:
                 return {'ok': False, 'error': str(exc)}
+        if target == 'cn_futures' and sym not in _presets(target):
+            try:
+                CN.price(sym)
+            except CN.FeedUnavailable:
+                return {'ok': False, 'error': '国内期货行情暂时不可用'}
+            except Exception:
+                return {'ok': False, 'error': f'国内期货行情不可用或未找到合约：{sym}'}
         # MT5 与 TradingView 在行情线程连接；离线时仍能保存并切回。
         if target in _BINANCE_SOURCES and sym not in _presets(target) and (target, sym) != (self.source, self.symbol):
             try:
@@ -1431,6 +1445,8 @@ class LiveEngine:
             self.switch_req = {"source": target, "symbol": sym, "interval": iv, "analyze_now": analyze_now}
             if left_binance:
                 self.heat_ai_on = False
+                if target == "cn_futures":
+                    self.orderflow_on = False
                 if save_on_change:
                     self._save_settings()
             elif entered_binance:
