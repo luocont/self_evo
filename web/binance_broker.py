@@ -1,8 +1,9 @@
-"""币安 USD-M 永续测试网执行桥。
+"""币安 USD-M 永续合约执行桥。
 
-策略仍由项目内部引擎决策；本模块把本地状态变化同步到币安合约测试网：
+策略仍由项目内部引擎决策；本模块把本地状态变化同步到币安合约测试网或显式启用的实盘：
 开仓、TP1 半仓减仓、最终平仓，并在交易所侧同步挂出止损/止盈保护单。
-仅允许测试网/Demo 域名，不会向真实盘下单。
+实盘必须同时显式配置 mode=live、实盘域名和 confirm_live=true，并使用独立状态文件，
+避免测试网历史事件被重放到真实账户。
 """
 from __future__ import annotations
 
@@ -23,7 +24,11 @@ import httpx
 
 _LOG = logging.getLogger(__name__)
 DEFAULT_BASE = "https://testnet.binancefuture.com"
+LIVE_BASE = "https://fapi.binance.com"
 DEMO_HOSTS = {"testnet.binancefuture.com", "demo.binance.com"}
+LIVE_HOST = "fapi.binance.com"
+MODE_ALIASES = {"prod": "live", "production": "live", "real": "live"}
+VALID_MODES = {"live", "demo", "testnet"}
 DEFAULT_CONFIG_FILE = Path(os.environ.get(
     "BINANCE_CONFIG_FILE",
     str(Path.home() / ".config" / "self-evolving-trader" / "binance.json"),
@@ -58,22 +63,65 @@ class BinanceBridgeError(RuntimeError):
 
 def _safe_error(exc: BaseException) -> str:
     if isinstance(exc, BinanceApiError):
-        text = f"币安模拟盘 {exc.code}: {exc.message}"
+        text = f"币安合约 {exc.code}: {exc.message}"
     elif isinstance(exc, httpx.TimeoutException):
-        text = "币安模拟盘请求超时"
+        text = "币安合约请求超时"
     elif isinstance(exc, httpx.HTTPError):
-        text = f"币安模拟盘网络错误（{type(exc).__name__}）"
+        text = f"币安合约网络错误（{type(exc).__name__}）"
     else:
         text = str(exc) or type(exc).__name__
     return text.replace("\n", " ")[:400]
 
 
-def _validate_demo_base(base: str) -> tuple[str, str]:
+def _validate_base(base: str, requested_mode: str = "") -> tuple[
+    str, str, bool, bool, bool, str
+]:
     normalized = str(base or DEFAULT_BASE).strip().rstrip("/")
     parsed = urlparse(normalized)
-    if parsed.scheme != "https" or parsed.hostname not in DEMO_HOSTS:
-        return normalized, "仅允许币安测试网或 Demo 地址，拒绝连接真实盘"
-    return normalized, ""
+    if parsed.scheme != "https":
+        return normalized, "", True, True, False, "币安合约地址必须使用 HTTPS"
+    host_mode = {
+        LIVE_HOST: "live",
+        "testnet.binancefuture.com": "testnet",
+        "demo.binance.com": "demo",
+    }.get(parsed.hostname or "")
+    if not host_mode:
+        return normalized, "", True, True, False, "仅允许币安 USDⓈ-M 测试网、Demo 或实盘域名"
+    mode = str(requested_mode or "").strip().lower()
+    mode = MODE_ALIASES.get(mode, mode)
+    if mode and mode not in VALID_MODES:
+        return normalized, host_mode, host_mode != "live", host_mode != "live", host_mode == "live", (
+            f"未知币安运行模式 {mode!r}，仅支持 live、demo、testnet"
+        )
+    if not mode:
+        if host_mode == "live":
+            return (
+                normalized, host_mode, False, False, True,
+                "使用币安实盘域名必须显式设置 mode=live",
+            )
+        mode = "testnet" if host_mode in DEMO_HOSTS else host_mode
+    if host_mode == "live" and mode != "live":
+        return (
+            normalized, host_mode, False, False, True,
+            "实盘域名只能与 mode=live 配合使用",
+        )
+    if mode == "live" and host_mode != "live":
+        return (
+            normalized, host_mode, True, True, False,
+            f"mode=live 必须使用 {LIVE_BASE}",
+        )
+    if mode == "demo" and host_mode != "demo":
+        return (
+            normalized, host_mode, True, True, False,
+            "mode=demo 必须使用 https://demo.binance.com",
+        )
+    if mode == "testnet" and host_mode not in {"testnet", "demo"}:
+        return (
+            normalized, host_mode, True, True, False,
+            "mode=testnet 只能使用币安测试网或 Demo 域名",
+        )
+    live = host_mode == "live"
+    return normalized, host_mode, not live, not live, live, ""
 
 
 def load_config(path: Path | None = None) -> dict:
@@ -103,14 +151,23 @@ def load_config(path: Path | None = None) -> dict:
     except (TypeError, ValueError):
         leverage = 5
     leverage = min(max(leverage, 1), 125)
-    base, base_error = _validate_demo_base(raw.get("base") or DEFAULT_BASE)
+    requested_mode = str(raw.get("mode") or "").strip().lower()
+    requested_mode = MODE_ALIASES.get(requested_mode, requested_mode)
+    default_base = LIVE_BASE if requested_mode == "live" else DEFAULT_BASE
+    base, mode, demo, testnet, live, base_error = _validate_base(
+        raw.get("base") or default_base, requested_mode
+    )
     symbol = str(raw.get("symbol") or "SOLUSDT").strip().upper()
+    configured_enabled = raw.get("enabled", not live)
     return {
         "api_key": str(api_key).strip(),
         "secret_key": str(secret_key).strip(),
-        "enabled": raw.get("enabled", True) is not False,
-        "demo": True,
-        "testnet": True,
+        "enabled": configured_enabled is True,
+        "confirm_live": raw.get("confirm_live", False) is True,
+        "mode": mode or requested_mode or "testnet",
+        "live": live,
+        "demo": demo,
+        "testnet": testnet,
         "margin_usdt": margin,
         "leverage": leverage,
         "symbol": symbol,
@@ -182,12 +239,12 @@ class BinanceClient:
         payload = self._raw_request("GET", "/fapi/v1/time", {}, private=False, retry_time=False)
         server_time = int(payload.get("serverTime") or 0)
         if server_time <= 0:
-            raise BinanceBridgeError("币安模拟盘未返回服务器时间")
+            raise BinanceBridgeError("币安合约未返回服务器时间")
         self._time_offset_ms = server_time - int(time.time() * 1000)
         return server_time
 
     def _raw_request(self, method: str, path: str, params: dict, *, private: bool,
-                     retry_time: bool = True) -> dict | list:
+                     retry_time: bool = True, base: str | None = None) -> dict | list:
         method = method.upper()
         query_params = dict(params or {})
         if private:
@@ -206,7 +263,7 @@ class BinanceClient:
         try:
             response = self._http.request(
                 method,
-                self.base + request_path,
+                (base or self.base) + request_path,
                 headers=self._headers(private=private),
             )
         except httpx.HTTPError:
@@ -222,7 +279,9 @@ class BinanceClient:
             message = payload.get("msg") if isinstance(payload, dict) else ""
             if str(code) == "-1021" and retry_time:
                 self._server_time_ms()
-                return self._raw_request(method, path, params, private=private, retry_time=False)
+                return self._raw_request(
+                    method, path, params, private=private, retry_time=False, base=base
+                )
             raise BinanceApiError(
                 code,
                 str(message or f"HTTP {response.status_code}"),
@@ -255,16 +314,16 @@ class BinanceClient:
             payload = self.public_get("/fapi/v1/exchangeInfo")
             rows = payload.get("symbols") if isinstance(payload, dict) else None
             if not isinstance(rows, list):
-                raise BinanceBridgeError("币安模拟盘未返回合约列表")
+                raise BinanceBridgeError("币安合约未返回合约列表")
             self._exchange_symbols = {
                 str(row.get("symbol") or "").upper(): row
                 for row in rows if isinstance(row, dict)
             }
         row = self._exchange_symbols.get(symbol)
         if row is None:
-            raise BinanceBridgeError(f"币安模拟盘未找到合约 {symbol}")
+            raise BinanceBridgeError(f"币安合约未找到合约 {symbol}")
         if str(row.get("status") or "").upper() != "TRADING":
-            raise BinanceBridgeError(f"币安模拟盘合约 {symbol} 当前不可交易")
+            raise BinanceBridgeError(f"币安合约 {symbol} 当前不可交易")
         filters = row.get("filters") or []
         by_type = {
             str(item.get("filterType") or ""): item
@@ -298,16 +357,16 @@ class BinanceClient:
         symbol = symbol.strip().upper()
         payload = self.public_get("/fapi/v1/ticker/price", {"symbol": symbol})
         if not isinstance(payload, dict):
-            raise BinanceBridgeError("币安模拟盘未返回行情")
+            raise BinanceBridgeError("币安合约未返回行情")
         value = float(payload.get("price") or 0)
         if not math.isfinite(value) or value <= 0:
-            raise BinanceBridgeError(f"币安模拟盘 {symbol} 最新价无效")
+            raise BinanceBridgeError(f"币安合约 {symbol} 最新价无效")
         return value
 
     def account(self) -> dict:
         payload = self.private_get("/fapi/v2/account")
         if not isinstance(payload, dict):
-            raise BinanceBridgeError("币安模拟盘未返回账户信息")
+            raise BinanceBridgeError("币安合约未返回账户信息")
         def number(value, default=0.0):
             try:
                 parsed = float(value)
@@ -373,6 +432,21 @@ class BinanceClient:
         rows.sort(key=lambda row: int(row.get("time") or 0))
         return rows
 
+    def api_restrictions(self) -> dict:
+        payload = self._raw_request(
+            "GET", "/sapi/v1/account/apiRestrictions", {},
+            private=True, base="https://api.binance.com",
+        )
+        if not isinstance(payload, dict):
+            raise BinanceBridgeError("币安未返回 API 权限信息")
+        return {
+            "available": True,
+            "enable_reading": bool(payload.get("enableReading")),
+            "enable_futures": bool(payload.get("enableFutures")),
+            "enable_withdrawals": bool(payload.get("enableWithdrawals")),
+            "ip_restrict": bool(payload.get("ipRestrict")),
+        }
+
     def is_hedge_mode(self) -> bool:
         now = time.monotonic()
         if self._dual_mode and now - self._dual_mode[0] < 60:
@@ -386,7 +460,7 @@ class BinanceClient:
         symbol = symbol.strip().upper()
         payload = self.private_get("/fapi/v2/positionRisk", {"symbol": symbol})
         if not isinstance(payload, list):
-            raise BinanceBridgeError("币安模拟盘未返回持仓信息")
+            raise BinanceBridgeError("币安合约未返回持仓信息")
         signed = Decimal("0")
         weighted_entry = Decimal("0")
         upl = 0.0
@@ -453,10 +527,10 @@ class BinanceClient:
             "leverage": int(leverage),
         })
         if not isinstance(payload, dict) or "leverage" not in payload:
-            raise BinanceBridgeError("币安模拟盘未返回杠杆设置结果")
+            raise BinanceBridgeError("币安合约未返回杠杆设置结果")
         actual = int(payload["leverage"])
         if actual != int(leverage):
-            raise BinanceBridgeError(f"币安模拟盘杠杆设置为 {actual}x，不是目标 {leverage}x")
+            raise BinanceBridgeError(f"币安合约杠杆设置为 {actual}x，不是目标 {leverage}x")
         self._leverage_cache[symbol] = (time.monotonic(), actual)
         return actual
 
@@ -472,7 +546,10 @@ class BinanceClient:
                 "marginType": "CROSSED",
             })
         except BinanceApiError as exc:
-            if exc.code != "-4046" and "no need to change margin type" not in exc.message.lower():
+            message = exc.message.lower()
+            if (exc.code not in {"-4046", "-4168"}
+                    and "no need to change margin type" not in message
+                    and "multi-assets mode" not in message):
                 raise
         self.last_margin_type = "cross"
         return "cross"
@@ -525,7 +602,7 @@ class BinanceClient:
             params["reduceOnly"] = "true"
         payload = self.private_post("/fapi/v1/order", params)
         if not isinstance(payload, dict) or not payload.get("orderId"):
-            raise BinanceBridgeError("币安模拟盘下单接口没有返回 orderId")
+            raise BinanceBridgeError("币安合约下单接口没有返回 orderId")
         return payload
 
     def place_entry_order(self, symbol: str, side: str, quantity: str, price: str,
@@ -557,7 +634,7 @@ class BinanceClient:
             raise BinanceBridgeError(f"不支持的入场挂单类型：{kind}")
         payload = self.private_post("/fapi/v1/order", params)
         if not isinstance(payload, dict) or not payload.get("orderId"):
-            raise BinanceBridgeError("币安模拟盘入场挂单接口没有返回 orderId")
+            raise BinanceBridgeError("币安合约入场挂单接口没有返回 orderId")
         return payload
 
     def _place_conditional(self, order_type: str, symbol: str, side: str, stop_price: str,
@@ -584,7 +661,7 @@ class BinanceClient:
             params["positionSide"] = position_side.upper()
         payload = self.private_post("/fapi/v1/algoOrder", params)
         if not isinstance(payload, dict) or not _order_ref(payload):
-            raise BinanceBridgeError("币安模拟盘条件单接口没有返回 algoId")
+            raise BinanceBridgeError("币安合约条件单接口没有返回 algoId")
         return payload
 
     def place_stop_market(self, symbol: str, side: str, stop_price: str, clid: str, *,
@@ -709,10 +786,10 @@ class BinanceClient:
                 if status == "FILLED":
                     return last
                 if status in _ORDER_TERMINAL:
-                    raise BinanceBridgeError(f"币安模拟盘订单未完全成交（status={status}）")
+                    raise BinanceBridgeError(f"币安合约订单未完全成交（status={status}）")
             if time.monotonic() >= deadline:
                 if last is None:
-                    raise BinanceBridgeError("币安模拟盘订单查询超时")
+                    raise BinanceBridgeError("币安合约订单查询超时")
                 status = str(last.get("status") or "unknown").upper()
                 raise BinanceApiError("-1007", f"订单尚未完全成交（status={status}）", http_status=504)
             time.sleep(0.25)
@@ -725,21 +802,34 @@ class BinanceClient:
 class BinanceExecutionBridge:
     def __init__(self, *, config_file: Path | None = None, state_file: Path | None = None):
         self.config_file = Path(config_file or DEFAULT_CONFIG_FILE)
+        self.config = load_config(self.config_file)
         self.state_file = Path(state_file or DEFAULT_STATE_FILE)
         if state_file is None and config_file is not None:
-            self.state_file = self.config_file.with_name("binance_bridge_state.json")
-        self.config = load_config(self.config_file)
+            state_name = (
+                "binance_live_bridge_state.json"
+                if self.config.get("live") else "binance_bridge_state.json"
+            )
+            self.state_file = self.config_file.with_name(state_name)
+        elif (state_file is None and self.config.get("live")
+              and not os.environ.get("BINANCE_STATE_FILE")):
+            self.state_file = DEFAULT_STATE_FILE.with_name("binance_live_bridge_state.json")
         self.configured = bool(self.config.get("api_key") and self.config.get("secret_key"))
         self.enabled = bool(self.configured and self.config.get("enabled", True))
         self.config_error = ""
         if not self.configured:
-            self.config_error = f"未配置币安模拟盘凭据：{self.config_file}"
+            self.config_error = f"未配置币安合约凭据：{self.config_file}"
         elif self.config.get("base_error"):
             self.configured = False
             self.enabled = False
             self.config_error = str(self.config.get("base_error"))
+        elif self.enabled and self.config.get("live") and not self.config.get("confirm_live"):
+            self.enabled = False
+            self.config_error = "币安实盘自动下单需要 confirm_live=true"
         elif not self.enabled:
-            self.config_error = "币安模拟盘执行已在配置中关闭"
+            self.config_error = (
+                "币安实盘执行已在配置中关闭"
+                if self.config.get("live") else "币安模拟盘执行已在配置中关闭"
+            )
         self._client = BinanceClient(self.config) if self.configured else None
         self._lock = threading.RLock()
         self._start_lock = threading.Lock()
@@ -758,8 +848,10 @@ class BinanceExecutionBridge:
             "enabled": self.enabled,
             "configured": self.configured,
             "connected": False,
-            "demo": True,
-            "testnet": True,
+            "mode": self.config.get("mode"),
+            "live": bool(self.config.get("live")),
+            "demo": bool(self.config.get("demo")),
+            "testnet": bool(self.config.get("testnet")),
             "symbol": self._market,
             "account_equity": None,
             "usdt_equity": None,
@@ -959,9 +1051,11 @@ class BinanceExecutionBridge:
             })
         return {
             "ok": True,
-            "demo": True,
-            "testnet": True,
-            "source": "binance_testnet",
+            "mode": self.config.get("mode"),
+            "live": bool(self.config.get("live")),
+            "demo": bool(self.config.get("demo")),
+            "testnet": bool(self.config.get("testnet")),
+            "source": "binance_live" if self.config.get("live") else "binance_testnet",
             "symbol": self._market,
             "cumulative_pnl": float(cumulative),
             "return_pct": return_pct,
@@ -983,6 +1077,9 @@ class BinanceExecutionBridge:
             "stale": False,
             "cached": False,
             "note": (
+                "累计收益按币安实盘合约账户权益减净转入计算，"
+                "包含已实现盈亏、手续费、资金费和当前浮动盈亏。"
+                if self.config.get("live") else
                 "累计收益按币安模拟盘账户权益减净转入计算，"
                 "包含已实现盈亏、手续费、资金费和当前浮动盈亏。"
             ),
@@ -991,8 +1088,12 @@ class BinanceExecutionBridge:
     def pnl_summary(self, *, force: bool = False, max_age: float = 10.0) -> dict:
         if self._client is None or not self.configured:
             return {
-                "ok": False, "demo": True, "testnet": True,
-                "error": self.config_error or "币安模拟盘未配置",
+                "ok": False,
+                "mode": self.config.get("mode"),
+                "live": bool(self.config.get("live")),
+                "demo": bool(self.config.get("demo")),
+                "testnet": bool(self.config.get("testnet")),
+                "error": self.config_error or "币安合约未配置",
             }
         with self._pnl_lock:
             now = time.monotonic()
@@ -1009,7 +1110,11 @@ class BinanceExecutionBridge:
                     stale.update(stale=True, cached=True, error=_safe_error(exc))
                     return stale
                 return {
-                    "ok": False, "demo": True, "testnet": True,
+                    "ok": False,
+                    "mode": self.config.get("mode"),
+                    "live": bool(self.config.get("live")),
+                    "demo": bool(self.config.get("demo")),
+                    "testnet": bool(self.config.get("testnet")),
                     "error": _safe_error(exc),
                 }
             self._pnl_cache = payload
@@ -1024,10 +1129,10 @@ class BinanceExecutionBridge:
                 units: int | None = None) -> bool:
         if action not in {"entry", "cancel_entry", "open", "add",
                           "half", "close", "protect"}:
-            raise ValueError("不支持的币安模拟盘同步动作")
+            raise ValueError("不支持的币安合约同步动作")
         if not self.enabled:
             with self._lock:
-                self._status["order_error"] = self.config_error or "币安模拟盘执行未启用"
+                self._status["order_error"] = self.config_error or "币安合约执行未启用"
             return False
         market = str(symbol or self._market).strip().upper()
         if action == "protect":
@@ -1196,7 +1301,7 @@ class BinanceExecutionBridge:
                 self._status["refresh_error"] = text
                 self._status["last_refresh_ts"] = time.time()
             if self._last_refresh_log == 0.0 or time.monotonic() - self._last_refresh_log > 60:
-                _LOG.warning("币安模拟盘状态刷新失败：%s", text)
+                _LOG.warning("币安合约状态刷新失败：%s", text)
                 self._last_refresh_log = time.monotonic()
 
     def _maybe_recover_missing_protection(self, symbol: str, position: dict) -> bool:
@@ -1239,7 +1344,7 @@ class BinanceExecutionBridge:
             tp1=spec["tp1"], tp2=spec["tp2"],
             half_closed=bool(episode.get("half_closed")),
         )
-        _LOG.warning("币安模拟盘检测到持仓缺少保护单，已排队补挂 %s", episode_id)
+        _LOG.warning("币安合约检测到持仓缺少保护单，已排队补挂 %s", episode_id)
         return True
 
     def _process_event(self, event: dict) -> None:
@@ -1269,7 +1374,7 @@ class BinanceExecutionBridge:
                 with self._lock:
                     self._status["order_error"] = text
                 _LOG.warning(
-                    "币安模拟盘同步失败 %s %s：%s",
+                    "币安合约同步失败 %s %s：%s",
                     event.get("episode_id"), event.get("action"), text,
                 )
                 return
@@ -1285,7 +1390,7 @@ class BinanceExecutionBridge:
                     self._status["last_order_action"] = event.get("action") or ""
                     self._status["last_sync_ts"] = time.time()
                 _LOG.info(
-                    "币安模拟盘等待入场挂单成交 %s %s",
+                    "币安合约等待入场挂单成交 %s %s",
                     event.get("episode_id"), event.get("action"),
                 )
                 return
@@ -1299,7 +1404,7 @@ class BinanceExecutionBridge:
                 self._status["last_sync_ts"] = time.time()
                 self._status["order_error"] = ""
             _LOG.info(
-                "币安模拟盘同步完成 %s %s",
+                "币安合约同步完成 %s %s",
                 event.get("episode_id"), event.get("action"),
             )
             return
@@ -1357,7 +1462,7 @@ class BinanceExecutionBridge:
                 number = 0.0
             out[field] = number
         if not all(math.isfinite(value) and value > 0 for value in out.values()):
-            raise BinanceBridgeError("币安模拟盘保护单缺少完整的止损/止盈价格")
+            raise BinanceBridgeError("币安合约保护单缺少完整的止损/止盈价格")
         return out
 
     def _next_protection_batch(self, event: dict) -> str:
@@ -1398,12 +1503,12 @@ class BinanceExecutionBridge:
         if (actual_leverage is not None
                 and abs(float(actual_leverage) - target_leverage) > 1e-9):
             raise BinanceBridgeError(
-                f"币安模拟盘实际杠杆 {actual_leverage}x 与目标 {target_leverage}x 不一致"
+                f"币安合约实际杠杆 {actual_leverage}x 与目标 {target_leverage}x 不一致"
             )
         margin_type = str(position.get("margin_type") or "").lower()
         if margin_type and margin_type != "cross":
             raise BinanceBridgeError(
-                f"币安模拟盘保证金模式 {margin_type} 与目标 cross 不一致"
+                f"币安合约保证金模式 {margin_type} 与目标 cross 不一致"
             )
 
     def _protect_open_or_close(self, event: dict, position: dict, *,
@@ -1509,7 +1614,7 @@ class BinanceExecutionBridge:
             protection=None,
         )
         raise BinanceBridgeError(
-            f"币安模拟盘强平价 {liquidation} 位于策略止损 {sl} 之前，已紧急平仓"
+            f"币安合约强平价 {liquidation} 位于策略止损 {sl} 之前，已紧急平仓"
         )
 
     def _place_protection_idempotent(self, event: dict, kind: str, *, side: str,
@@ -1760,7 +1865,7 @@ class BinanceExecutionBridge:
         minimum = info["min_qty"]
         min_notional = info["min_notional"]
         if price <= 0 or step <= 0:
-            raise BinanceBridgeError("币安模拟盘合约规格或价格无效")
+            raise BinanceBridgeError("币安合约规格或价格无效")
         target_notional = Decimal(str(self.config["margin_usdt"])) * Decimal(str(self.config["leverage"]))
         raw = target_notional / Decimal(str(price))
         quantity = _floor_step(raw, step)
@@ -1796,7 +1901,7 @@ class BinanceExecutionBridge:
                     raise
         order_id = str(order.get("orderId") or event.get("orderId") or "")
         if not order_id:
-            raise BinanceBridgeError("币安模拟盘订单缺少 orderId")
+            raise BinanceBridgeError("币安合约订单缺少 orderId")
         event["orderId"] = order_id
         event["order_side"] = side
         event["order_size"] = quantity
@@ -1828,21 +1933,21 @@ class BinanceExecutionBridge:
             status = str(existing.get("status") or "").upper()
             if status in _ORDER_TERMINAL:
                 raise BinanceBridgeError(
-                    f"币安模拟盘入场挂单已处于 {status} 状态，不能重复提交"
+                    f"币安合约入场挂单已处于 {status} 状态，不能重复提交"
                 )
             return {
                 "status": "pending",
                 "order_id": str(existing.get("orderId") or ""),
                 "quantity": str(existing.get("origQty") or ""),
                 "entry": entry,
-                "note": "入场挂单已在币安模拟盘等待成交",
+                "note": "入场挂单已在币安合约等待成交",
             }
         position = self._client.position(symbol)
         requested_units = int(event.get("units") or 0)
         is_add = False
         if position is not None:
             if position["side"] != side:
-                raise BinanceBridgeError("币安模拟盘已有反向持仓，拒绝叠加反向入场单")
+                raise BinanceBridgeError("币安合约已有反向持仓，拒绝叠加反向入场单")
             if not bridge_units:
                 bridge_units = 1
             if not requested_units:
@@ -1854,7 +1959,7 @@ class BinanceExecutionBridge:
                 return {
                     "status": "already_open",
                     "quantity": float(position["quantity"]),
-                    "note": "币安模拟盘已有同向持仓，未重复挂入场单",
+                    "note": "币安合约已有同向持仓，未重复挂入场单",
                     "protection": protection,
                 }
             is_add = True
@@ -1916,8 +2021,8 @@ class BinanceExecutionBridge:
             "target_notional_usdt": float(target_notional),
             "units": requested_units,
             "note": (
-                "同向加仓挂单已提交币安模拟盘，等待触价成交"
-                if is_add else "入场挂单已提交币安模拟盘，等待触价成交"
+                "同向加仓挂单已提交币安合约，等待触价成交"
+                if is_add else "入场挂单已提交币安合约，等待触价成交"
             ),
         }
 
@@ -1992,7 +2097,7 @@ class BinanceExecutionBridge:
             return {
                 "status": "canceled",
                 "canceled": canceled,
-                "note": "币安模拟盘同向加仓挂单已撤销",
+                "note": "币安合约同向加仓挂单已撤销",
             }
         if position is not None and (
                 not expected_side or position["side"] == expected_side):
@@ -2018,7 +2123,7 @@ class BinanceExecutionBridge:
         return {
             "status": "canceled",
             "canceled": canceled,
-            "note": "币安模拟盘入场挂单已撤销",
+            "note": "币安合约入场挂单已撤销",
         }
 
     def _sync_open(self, event: dict) -> dict:
@@ -2041,22 +2146,22 @@ class BinanceExecutionBridge:
                 return {
                     "status": "already_open",
                     "quantity": float(position["quantity"]),
-                    "note": "币安模拟盘已有同向持仓，未重复开仓",
+                    "note": "币安合约已有同向持仓，未重复开仓",
                     "protection": protection,
                 }
-            raise BinanceBridgeError("币安模拟盘已有反向持仓，拒绝重复/反向叠加")
+            raise BinanceBridgeError("币安合约已有反向持仓，拒绝重复/反向叠加")
         episode = self._episode_state(episode_id)
         if episode.get("opened"):
             self._client.cancel_bridge_orders(symbol)
             return {
                 "status": "already_managed_flat",
-                "note": "该局已在币安模拟盘开过仓，当前为空仓，未自动重开",
+                "note": "该局已在币安合约开过仓，当前为空仓，未自动重开",
             }
         if episode.get("flat"):
             self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
             return {
                 "status": "already_flat",
-                "note": "该局在币安模拟盘已结束，未追补开仓",
+                "note": "该局在币安合约已结束，未追补开仓",
             }
         entry_status = self._pending_entry_status(symbol, episode, expected_side)
         if entry_status:
@@ -2085,7 +2190,7 @@ class BinanceExecutionBridge:
         )
         filled, _ = self._wait_position(symbol, expect_side=expected_side, timeout=3.0)
         if filled is None:
-            raise BinanceBridgeError("开仓订单成交后币安模拟盘未显示持仓")
+            raise BinanceBridgeError("开仓订单成交后币安合约未显示持仓")
         self._set_episode_state(
             episode_id,
             opened=True,
@@ -2155,11 +2260,11 @@ class BinanceExecutionBridge:
             return {
                 "status": "already_added",
                 "units": bridge_units,
-                "note": "该同向加仓已在币安模拟盘同步",
+                "note": "该同向加仓已在币安合约同步",
             }
         position = self._client.position(symbol)
         if position is None:
-            raise BinanceBridgeError("同向加仓失败：币安模拟盘当前无持仓")
+            raise BinanceBridgeError("同向加仓失败：币安合约当前无持仓")
         if position["side"] != expected_side:
             raise BinanceBridgeError(
                 f"本地加仓方向 {expected_side} 与币安持仓方向 {position['side']} 不一致"
@@ -2246,12 +2351,12 @@ class BinanceExecutionBridge:
                 break
             time.sleep(0.2)
         if filled is None:
-            raise BinanceBridgeError("加仓订单成交后币安模拟盘未显示持仓")
+            raise BinanceBridgeError("加仓订单成交后币安合约未显示持仓")
         after_qty = _decimal(filled["quantity"], "0")
         if after_qty <= before_qty and recorded_qty > 0 and after_qty > recorded_qty:
             filled = dict(filled, quantity=after_qty)
         elif after_qty <= before_qty:
-            raise BinanceBridgeError("加仓订单成交后币安模拟盘持仓数量未增加")
+            raise BinanceBridgeError("加仓订单成交后币安合约持仓数量未增加")
         self._set_episode_state(
             episode_id,
             opened=True,
@@ -2295,11 +2400,11 @@ class BinanceExecutionBridge:
                     }
             self._client.cancel_bridge_orders(symbol)
             self._set_episode_state(episode_id, flat=True, protection=None)
-            return {"status": "already_flat", "note": "币安模拟盘当前无持仓"}
+            return {"status": "already_flat", "note": "币安合约当前无持仓"}
         expected_side = event.get("side")
         if expected_side and position["side"] != expected_side:
             raise BinanceBridgeError(
-                f"本地持仓方向 {expected_side} 与币安模拟盘持仓方向 {position['side']} 不一致"
+                f"本地持仓方向 {expected_side} 与币安合约持仓方向 {position['side']} 不一致"
             )
         self._verify_liquidation_safety(event, position)
         half_closed = bool(event.get("half_closed"))
@@ -2337,11 +2442,11 @@ class BinanceExecutionBridge:
                     }
             self._client.cancel_bridge_orders(symbol)
             self._set_episode_state(episode_id, flat=True, protection=None)
-            return {"status": "already_flat", "note": "币安模拟盘当前无持仓"}
+            return {"status": "already_flat", "note": "币安合约当前无持仓"}
         expected_side = event.get("side")
         if expected_side and position["side"] != expected_side:
             raise BinanceBridgeError(
-                f"本地持仓方向 {expected_side} 与币安模拟盘持仓方向 {position['side']} 不一致"
+                f"本地持仓方向 {expected_side} 与币安合约持仓方向 {position['side']} 不一致"
             )
         episode = self._episode_state(episode_id)
         try:
@@ -2354,7 +2459,7 @@ class BinanceExecutionBridge:
             self._set_episode_state(episode_id, half_closed=True)
             return {
                 "status": "already_half",
-                "note": "币安模拟盘 TP1 已成交半仓，未重复减仓",
+                "note": "币安合约 TP1 已成交半仓，未重复减仓",
                 "position_quantity": float(position["quantity"]),
                 "protection": protection,
             }
@@ -2395,7 +2500,7 @@ class BinanceExecutionBridge:
                 )
                 return {
                     "status": "already_flat",
-                    "note": "半仓处理时币安模拟盘已无持仓，未重复下单",
+                    "note": "半仓处理时币安合约已无持仓，未重复下单",
                 }
             try:
                 self._ensure_protection(event, current, half_closed=False)
@@ -2442,11 +2547,11 @@ class BinanceExecutionBridge:
         if position is None:
             self._client.cancel_bridge_orders(symbol)
             self._set_episode_state(episode_id, flat=True, half_closed=True, protection=None)
-            return {"status": "already_flat", "note": "币安模拟盘当前无持仓"}
+            return {"status": "already_flat", "note": "币安合约当前无持仓"}
         expected_side = event.get("side")
         if expected_side and position["side"] != expected_side:
             raise BinanceBridgeError(
-                f"本地持仓方向 {expected_side} 与币安模拟盘持仓方向 {position['side']} 不一致"
+                f"本地持仓方向 {expected_side} 与币安合约持仓方向 {position['side']} 不一致"
             )
         info = self._instrument(symbol)
         step = info["step_size"]
@@ -2482,7 +2587,7 @@ class BinanceExecutionBridge:
         remaining, _ = self._wait_position(symbol, expect_flat=True, timeout=3.0)
         if remaining is not None:
             raise BinanceBridgeError(
-                f"平仓后币安模拟盘仍有剩余持仓 {remaining['quantity']}"
+                f"平仓后币安合约仍有剩余持仓 {remaining['quantity']}"
             )
         self._client.cancel_bridge_orders(symbol)
         self._set_episode_state(episode_id, flat=True, half_closed=True, protection=None)
@@ -2506,15 +2611,17 @@ def check_connection(config_file: Path | None = None) -> dict:
     result = {
         "ok": False,
         "configured": configured,
-        "demo": True,
-        "testnet": True,
+        "mode": config.get("mode"),
+        "live": bool(config.get("live")),
+        "demo": bool(config.get("demo")),
+        "testnet": bool(config.get("testnet")),
         "base": config.get("base"),
         "margin_usdt": config.get("margin_usdt"),
         "leverage": config.get("leverage"),
         "symbol": config.get("symbol"),
     }
     if not configured:
-        result["error"] = config.get("base_error") or "未配置币安模拟盘凭据"
+        result["error"] = config.get("base_error") or "未配置币安合约凭据"
         return result
     client = BinanceClient(config)
     try:
@@ -2535,8 +2642,29 @@ def check_connection(config_file: Path | None = None) -> dict:
             raise BinanceBridgeError(
                 f"目标订单名义价值低于最小名义价值 {instrument['min_notional']} USDT"
             )
+        usdt_available = float(balance.get("usdt_avail") or 0)
+        required_margin = float(config.get("margin_usdt") or 0)
+        warnings = []
+        permissions = None
+        if config.get("live"):
+            try:
+                permissions = client.api_restrictions()
+                if not permissions.get("enable_futures"):
+                    warnings.append("API 密钥未开启“允许合约交易”权限")
+                if not permissions.get("ip_restrict"):
+                    warnings.append("API 密钥未设置服务器 IP 白名单")
+            except Exception as exc:
+                permissions = {"available": False, "error": _safe_error(exc)}
+        if usdt_available + 1e-9 < required_margin:
+            warnings.append(
+                f"U 本位合约可用余额 {usdt_available:.8f} USDT 低于单笔保证金 "
+                f"{required_margin:.2f} USDT"
+            )
         result.update({
             "ok": True,
+            "trading_ready": not warnings,
+            "warnings": warnings,
+            "api_permissions": permissions,
             "price": price,
             "quantity_for_target": _fmt_qty(quantity, instrument["step_size"]),
             "target_notional_usdt": float(target_notional),
@@ -2549,7 +2677,8 @@ def check_connection(config_file: Path | None = None) -> dict:
             },
             "account_equity": balance.get("total_eq"),
             "usdt_equity": balance.get("usdt_eq"),
-            "usdt_available": balance.get("usdt_avail"),
+            "usdt_available": usdt_available,
+            "required_margin_usdt": required_margin,
             "account_leverage": leverage,
             "position": None if position is None else {
                 "side": position["side"],

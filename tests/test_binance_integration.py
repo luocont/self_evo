@@ -183,9 +183,9 @@ def test_binance_position_snapshot_net_mode():
     assert leverage == 5.0
 
 
-def test_binance_bridge_rejects_production_base_and_hides_credentials(tmp_path):
-    prod_config = tmp_path / "prod.json"
-    prod_config.write_text(json.dumps({
+def test_binance_bridge_requires_explicit_live_mode_and_confirmation(tmp_path):
+    implicit_live = tmp_path / "implicit-live.json"
+    implicit_live.write_text(json.dumps({
         "api_key": "very-secret-key",
         "secret_key": "very-secret-value",
         "enabled": True,
@@ -193,9 +193,40 @@ def test_binance_bridge_rejects_production_base_and_hides_credentials(tmp_path):
         "margin_usdt": 10,
         "leverage": 5,
     }), encoding="utf-8")
-    blocked = binance_broker.BinanceExecutionBridge(config_file=prod_config)
+    blocked = binance_broker.BinanceExecutionBridge(config_file=implicit_live)
     assert not blocked.enabled
-    assert "真实盘" in blocked.status()["last_error"]
+    assert "mode=live" in blocked.status()["last_error"]
+
+    unconfirmed = tmp_path / "unconfirmed-live.json"
+    unconfirmed.write_text(json.dumps({
+        "api_key": "very-secret-key",
+        "secret_key": "very-secret-value",
+        "enabled": True,
+        "mode": "live",
+        "base": "https://fapi.binance.com",
+        "margin_usdt": 10,
+        "leverage": 5,
+    }), encoding="utf-8")
+    pending = binance_broker.BinanceExecutionBridge(config_file=unconfirmed)
+    assert not pending.enabled
+    assert "confirm_live" in pending.status()["last_error"]
+
+    live_config = tmp_path / "live.json"
+    live_config.write_text(json.dumps({
+        "api_key": "very-secret-key",
+        "secret_key": "very-secret-value",
+        "enabled": True,
+        "mode": "live",
+        "confirm_live": True,
+        "base": "https://fapi.binance.com",
+        "margin_usdt": 10,
+        "leverage": 5,
+    }), encoding="utf-8")
+    live = binance_broker.BinanceExecutionBridge(config_file=live_config)
+    assert live.enabled and live.configured
+    assert live.status()["live"] is True
+    assert live.status()["demo"] is False
+    assert live.state_file.name == "binance_live_bridge_state.json"
 
     demo_config = tmp_path / "binance.json"
     demo_config.write_text(json.dumps({
@@ -210,8 +241,61 @@ def test_binance_bridge_rejects_production_base_and_hides_credentials(tmp_path):
     output = json.dumps(bridge.status(), ensure_ascii=False)
     assert "very-secret" not in output
     assert bridge.enabled and bridge.configured
+    assert bridge.status()["live"] is False
+    assert bridge.state_file.name == "binance_bridge_state.json"
     assert bridge.status()["margin_usdt"] == 10.0
     assert bridge.status()["leverage"] == 5
+
+
+def test_binance_live_permissions_are_read_from_spot_api():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={
+            "ipRestrict": True,
+            "enableReading": True,
+            "enableFutures": True,
+            "enableWithdrawals": False,
+        })
+
+    config = {
+        "api_key": "test-key", "secret_key": "test-secret", "enabled": True,
+        "mode": "live", "live": True, "demo": False, "testnet": False,
+        "margin_usdt": 10.0, "leverage": 5, "symbol": "SOLUSDT",
+        "base": "https://fapi.binance.com", "config_path": "",
+    }
+    client = binance_broker.BinanceClient(config, transport=httpx.MockTransport(handler))
+    permissions = client.api_restrictions()
+    assert permissions["enable_futures"] is True
+    assert permissions["enable_withdrawals"] is False
+    assert permissions["ip_restrict"] is True
+    request_url = urlsplit(str(seen[0].url))
+    assert request_url.scheme == "https"
+    assert request_url.netloc == "api.binance.com"
+    assert request_url.path == "/sapi/v1/account/apiRestrictions"
+    assert _query(seen[0])["recvWindow"] == "5000"
+
+
+def test_binance_cross_margin_accepts_multi_assets_mode():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(400, json={
+            "code": -4168,
+            "msg": "Margin type cannot be changed if multi-assets mode is enabled.",
+        })
+
+    config = {
+        "api_key": "test-key", "secret_key": "test-secret", "enabled": True,
+        "mode": "live", "live": True, "demo": False, "testnet": False,
+        "margin_usdt": 10.0, "leverage": 5, "symbol": "SOLUSDT",
+        "base": "https://fapi.binance.com", "config_path": "",
+    }
+    client = binance_broker.BinanceClient(config, transport=httpx.MockTransport(handler))
+    assert client.set_cross_margin("SOLUSDT") == "cross"
+    assert seen[0].url.path == "/fapi/v1/marginType"
 
 
 def test_binance_signal_transitions_mirror_to_demo(monkeypatch):

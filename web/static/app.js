@@ -1076,9 +1076,10 @@
     const host = $("binanceStatus");
     if (!host) return;
     if (!S || !isBinanceSource(S.source) || !x || (!x.active && !x.configured)) { host.innerHTML = ""; return; }
+    const live = x.live === true || x.mode === "live";
     const online = x.active && x.connected;
-    const badge = !x.active ? '<span class="badge b-hold">未启用</span>'
-      : online ? '<span class="badge b-buy">已连接</span>'
+    const badge = !x.active ? `<span class="badge b-hold">${live ? "实盘未启用" : "未启用"}</span>`
+      : online ? `<span class="badge ${live ? "b-sell" : "b-buy"}">${live ? "实盘已连接" : "已连接"}</span>`
       : '<span class="badge b-tp1">连接中</span>';
     const side = x.position_side === "buy" ? "多" : x.position_side === "sell" ? "空" : "";
     const qty = Number(x.position_contracts).toLocaleString("en-US", {maximumFractionDigits: 6});
@@ -1100,7 +1101,9 @@
     const liq = x.liquidation_price ? fx(x.liquidation_price) : (x.position_side ? "远离" : "—");
     const last = x.last_order_action ? `${x.last_order_action}${x.last_order_id ? " · " + x.last_order_id : ""}` : "等待策略信号";
     const err = x.last_error ? `<div class="reason" style="color:#fb7185">${esc(x.last_error)}</div>` : "";
-    host.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">BINANCE TESTNET · 模拟盘执行</span>${badge}</div>
+    const title = live ? "BINANCE 实盘 · 合约执行" : "BINANCE TESTNET · 模拟盘执行";
+    const venue = live ? "币安合约实盘" : "币安合约测试网";
+    host.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">${title}</span>${badge}</div>
       <div class="kv"><div><span>信号 K 线</span><b>${esc(x.signal_source === "binance_spot" ? "币安现货" : "币安合约")}</b></div>
       <div><span>币安合约</span><b>${esc(x.symbol || "—")}</b></div>
       <div><span>USDT 权益</span><b>${equity}</b></div>
@@ -1110,7 +1113,7 @@
       <div><span>保护单</span><b>${esc(prot)}</b></div>
       <div><span>强平价</span><b>${esc(liq)}</b></div>
       <div><span>最近同步</span><b class="small">${esc(last)}</b></div></div>
-      <div class="muted small">K线和交易信号来自币安公开行情；每次策略信号按单笔 ${esc(x.margin_usdt)} USDT 保证金（${esc(x.leverage)}x 后名义约 ${esc(x.order_notional_usdt)} USDT）在币安合约测试网挂入场单等待成交，成交后挂止损/止盈保护单；不设总金额上限，仅受账户可用余额约束。5x 下会校验强平价必须晚于策略止损。</div>${err}</div>`;
+      <div class="muted small">K线和交易信号来自币安公开行情；每次策略信号按单笔 ${esc(x.margin_usdt)} USDT 保证金（${esc(x.leverage)}x 后名义约 ${esc(x.order_notional_usdt)} USDT）在${venue}挂入场单等待成交，成交后挂止损/止盈保护单；不设总金额上限，仅受账户可用余额约束。5x 下会校验强平价必须晚于策略止损。</div>${err}</div>`;
   }
 
   /* ---------------- AI 实时分析（SSE 流式 + 打字机） ---------------- */
@@ -1384,9 +1387,11 @@
   function renderPnl(d) {
     const box = $("tab-pnl");
     if (!box) return;
+    const live = d && (d.live === true || d.mode === "live");
     if (!d || d.ok === false) {
-      box.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">BINANCE TESTNET · 累计收益</span></div>
-        <div class="reason" style="color:#fb7185">${esc((d && d.error) || "暂时无法读取币安虚拟盘收益")}</div>
+      const title = live ? "BINANCE 实盘 · 累计收益" : "BINANCE TESTNET · 累计收益";
+      box.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">${title}</span></div>
+        <div class="reason" style="color:#fb7185">${esc((d && d.error) || "暂时无法读取币安合约收益")}</div>
         <div class="set-row" style="justify-content:flex-end"><button class="icon-btn" id="refreshPnl">重试</button></div></div>`;
       const btn = $("refreshPnl");
       if (btn) btn.onclick = () => loadPnl(true);
@@ -1396,6 +1401,8 @@
     const returnPct = d.return_pct === null || d.return_pct === undefined
       ? "—" : `${pnlSigned(d.return_pct, 4)}%`;
     const stale = d.stale ? `<span class="badge b-sell">缓存数据</span>` : "";
+    const title = live ? "BINANCE 实盘 · 累计收益" : "BINANCE TESTNET · 累计收益";
+    const accountLabel = live ? "实盘账户" : "模拟盘";
     const rows = (d.recent_income || []).map(row => {
       const amount = Number(row.income || 0);
       const label = PNL_INCOME_LABEL[row.income_type] || row.income_type || "其他";
@@ -1408,8 +1415,8 @@
     }).join("") || `<tr><td colspan="4" class="muted">暂无资金流水</td></tr>`;
     box.innerHTML = `
       <div class="card">
-        <div class="card-h"><span class="card-t">BINANCE TESTNET · 累计收益</span>
-          <span class="muted small">${stale}模拟盘</span></div>
+        <div class="card-h"><span class="card-t">${title}</span>
+          <span class="muted small">${stale}${accountLabel}</span></div>
         <div class="pnl-value ${pnlClass(cumulative)}">${pnlSigned(cumulative, 4)}<span class="pnl-unit">USDT</span></div>
         <div class="pnl-sub">
           <span class="badge ${cumulative > 0 ? "b-buy" : cumulative < 0 ? "b-sell" : "b-hold"}">收益率 ${returnPct}</span>
@@ -1452,9 +1459,10 @@
     const box = $("tab-pnl");
     if (!box) return;
     const id = ++pnlRequestId;
+    const title = "BINANCE 合约 · 累计收益";
     if (!box.dataset.loaded) {
       box.dataset.loaded = "1";
-      box.innerHTML = `<div class="card"><div class="empty">正在读取币安虚拟盘累计收益…</div></div>`;
+      box.innerHTML = `<div class="card"><div class="empty">正在读取币安合约累计收益…</div></div>`;
     }
     try {
       const response = await fetch(`/api/binance-pnl${force ? "?force=1" : ""}`, { cache: "no-store" });
@@ -1464,8 +1472,8 @@
       renderPnl(data);
     } catch {
       if (id !== pnlRequestId || !box.isConnected) return;
-      box.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">BINANCE TESTNET · 累计收益</span></div>
-        <div class="reason" style="color:#fb7185">读取币安虚拟盘收益失败，请检查服务器网络或 API 配置。</div>
+      box.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">${title}</span></div>
+        <div class="reason" style="color:#fb7185">读取币安合约收益失败，请检查服务器网络或 API 配置。</div>
         <div class="set-row" style="justify-content:flex-end"><button class="icon-btn" id="refreshPnl">重试</button></div></div>`;
       const btn = $("refreshPnl");
       if (btn) btn.onclick = () => loadPnl(true);
