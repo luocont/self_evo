@@ -12,6 +12,7 @@
 给 AI 的文本只有数字和中性描述，不下结论。取不到的部分自动跳过。
 """
 from __future__ import annotations
+from array import array
 import json
 import math
 import os
@@ -29,7 +30,9 @@ CACHE_FILE = Path(__file__).resolve().parent / ".heat_cache.jsonl"   # 挂单分
 
 DEPTH_SEC = 10            # 取挂单快照的间隔（秒）
 KLINE_SEC = 30            # 刷新 1 分钟 K 线的间隔（秒）
-HEAT_KEEP_H = 48          # 热力图保留多少小时
+HEAT_KEEP_H = 12          # 热力图保留多少小时
+HEAT_PAYLOAD_H = 6        # 页面最多回传多少小时，避免一次响应占用过多内存
+HEAT_MAX_COLUMNS = 240    # 单次回传最多列数
 WALL_WINDOW_SEC = 300     # 给 AI 的挂单墙：取最近几秒的平均
 
 
@@ -46,6 +49,120 @@ def _r3(x: float) -> float:
 
 def _rng(i: int, b: float, d: int) -> str:
     return f"{i * b:.{d}f}-{(i + 1) * b:.{d}f}"
+
+
+class _MinuteRow:
+    """紧凑的一分钟挂单桶。每格 20 字节左右，替代原先每格数百字节的嵌套 dict。"""
+
+    __slots__ = ("first", "bids", "asks", "counts")
+
+    def __init__(self, first: int, bids: array, asks: array, counts: array):
+        self.first = int(first)
+        self.bids = bids
+        self.asks = asks
+        self.counts = counts
+
+    @classmethod
+    def from_cells(cls, cells) -> "_MinuteRow | None":
+        parsed = []
+        for item in cells or []:
+            if not isinstance(item, (list, tuple)) or len(item) < 4:
+                continue
+            try:
+                i, b, a, c = int(item[0]), float(item[1]), float(item[2]), int(item[3])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if c > 0:
+                parsed.append((i, b, a, c))
+        if not parsed:
+            return None
+        lo = min(x[0] for x in parsed)
+        hi = max(x[0] for x in parsed)
+        n = hi - lo + 1
+        bids = array("d", [0.0]) * n
+        asks = array("d", [0.0]) * n
+        counts = array("I", [0]) * n
+        for i, b, a, c in parsed:
+            k = i - lo
+            bids[k] = b
+            asks[k] = a
+            counts[k] = c
+        return cls(lo, bids, asks, counts)
+
+    @classmethod
+    def empty(cls, first: int, last: int) -> "_MinuteRow":
+        n = max(0, last - first + 1)
+        return cls(first, array("d", [0.0]) * n,
+                   array("d", [0.0]) * n, array("I", [0]) * n)
+
+    def copy(self) -> "_MinuteRow":
+        return _MinuteRow(self.first, array("d", self.bids),
+                          array("d", self.asks), array("I", self.counts))
+
+    def add_snapshot(self, first: int, last: int, bid_q: dict[int, float],
+                     ask_q: dict[int, float]) -> None:
+        if last < first:
+            return
+        old_n = len(self.bids)
+        old_first = self.first
+        old_last = old_first + old_n - 1
+        new_first = min(old_first, first)
+        new_last = max(old_last, last)
+        if new_first != old_first or new_last != old_last:
+            n = new_last - new_first + 1
+            bids = array("d", [0.0]) * n
+            asks = array("d", [0.0]) * n
+            counts = array("I", [0]) * n
+            offset = old_first - new_first
+            bids[offset:offset + old_n] = self.bids
+            asks[offset:offset + old_n] = self.asks
+            counts[offset:offset + old_n] = self.counts
+            self.first, self.bids, self.asks, self.counts = new_first, bids, asks, counts
+        for i in range(first, last + 1):
+            k = i - self.first
+            self.bids[k] += bid_q.get(i, 0.0)
+            self.asks[k] += ask_q.get(i, 0.0)
+            self.counts[k] += 1
+
+    def items(self):
+        for k, c in enumerate(self.counts):
+            if c > 0:
+                yield self.first + k, (self.bids[k], self.asks[k], c)
+
+    def values(self):
+        for b, a, c in zip(self.bids, self.asks, self.counts):
+            if c > 0:
+                yield b, a, c
+
+    def get(self, i: int, default=None):
+        k = i - self.first
+        if 0 <= k < len(self.counts) and self.counts[k] > 0:
+            return self.bids[k], self.asks[k], self.counts[k]
+        return default
+
+    def __contains__(self, i: int) -> bool:
+        return self.get(i) is not None
+
+    def __getitem__(self, i: int):
+        value = self.get(i)
+        if value is None:
+            raise KeyError(i)
+        return value
+
+
+def _iter_row(row):
+    if isinstance(row, _MinuteRow):
+        yield from row.items()
+        return
+    if not isinstance(row, dict):
+        return
+    for i, value in row.items():
+        try:
+            b, a, c = float(value[0]), float(value[1]), int(value[2])
+        except (TypeError, ValueError, IndexError, OverflowError):
+            continue
+        if c > 0:
+            yield int(i), (b, a, c)
 
 
 
@@ -65,8 +182,8 @@ class HeatFeed:
         self.bin = 1.0
         self.gen = 0
         self.started_at = 0.0
-        # 分钟 -> {格子序号: [买单量和, 卖单量和, 次数]}
-        self.minutes: dict[int, dict[int, list]] = {}
+        # 分钟 -> 紧凑的挂单桶
+        self.minutes: dict[int, _MinuteRow] = {}
         # 1 分钟 K 线：开盘秒 -> (high, low, volume, close)
         self.k1: dict[int, tuple] = {}
         self.last_depth: dict | None = None
@@ -131,35 +248,67 @@ class HeatFeed:
     # ---- 存盘 / 读回 ----
     def _load_cache(self, symbol: str):
         p = self.cache_path
-        if p is None or not p.exists():
+        if not symbol or p is None or not p.exists():
             return
         cut = time.time() - HEAT_KEEP_H * 3600
         now_min = int(time.time() // 60) * 60
-        recs = []
+        latest_b = 0.0
         with self._file_lock:
             with p.open(encoding="utf-8") as f:
                 for line in f:
+                    if symbol not in line:
+                        continue
                     try:
                         d = json.loads(line)
                     except ValueError:
                         continue
-                    if d.get("s") == symbol and cut <= d.get("m", 0) < now_min:
-                        recs.append(d)
-        if not recs:
+                    if d.get("s") != symbol:
+                        continue
+                    m = d.get("m", 0)
+                    if cut <= m < now_min:
+                        try:
+                            b = float(d.get("b", 0) or 0)
+                        except (TypeError, ValueError):
+                            b = 0.0
+                        if b > 0:
+                            latest_b = b
+        if latest_b <= 0:
             return
-        b_saved = float(recs[-1].get("b", 0) or 0)       # 用最近一次存的格子大小，免得价格变了格子对不上
         with self.lock:
-            if b_saved <= 0 or not (0.25 <= b_saved / self.bin <= 4):
-                return                                    # 差太多就不用，重新攒
-            self.bin = b_saved
-            for d in recs:
-                if float(d.get("b", 0) or 0) != b_saved:
-                    continue
-                m = int(d["m"])
-                if m in self.minutes:
-                    continue
-                self.minutes[m] = {int(i): [float(bq), float(aq), int(c)] for i, bq, aq, c in d["c"]}
-                self._persisted.add(m)
+            current_bin = self.bin
+        if current_bin <= 0 or not (0.25 <= latest_b / current_bin <= 4):
+            return                                   # 差太多就不用，重新攒
+        loaded: dict[int, _MinuteRow] = {}
+        with self._file_lock:
+            with p.open(encoding="utf-8") as f:
+                for line in f:
+                    if symbol not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if d.get("s") != symbol:
+                        continue
+                    m = d.get("m", 0)
+                    if not cut <= m < now_min:
+                        continue
+                    try:
+                        if float(d.get("b", 0) or 0) != latest_b:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                    if int(m) in loaded:
+                        continue
+                    row = _MinuteRow.from_cells(d.get("c") or [])
+                    if row is not None:
+                        loaded[int(m)] = row
+        with self.lock:
+            self.bin = latest_b
+            for m, row in loaded.items():
+                if m not in self.minutes:
+                    self.minutes[m] = row
+                    self._persisted.add(m)
 
     def _persist_new(self):
         """把已经走完的分钟桶追加写进文件（当前这一分钟还在攒，先不写）。"""
@@ -169,7 +318,8 @@ class HeatFeed:
         cur = int(time.time() // 60) * 60
         with self.lock:
             gen, sym, b = self.gen, self.symbol, self.bin
-            todo = sorted((m, [[i, round(v[0], 3), round(v[1], 3), v[2]] for i, v in row.items()])
+            todo = sorted((m, [[i, round(float(v[0]), 3), round(float(v[1]), 3), int(v[2])]
+                               for i, v in _iter_row(row)])
                           for m, row in self.minutes.items()
                           if m < cur and m not in self._persisted)
         if not todo or not sym:
@@ -190,16 +340,14 @@ class HeatFeed:
             return
         cut = time.time() - HEAT_KEEP_H * 3600
         with self._file_lock:
-            keep = []
-            with p.open(encoding="utf-8") as f:
-                for line in f:
+            tmp = p.with_suffix(".tmp")
+            with p.open(encoding="utf-8") as src, tmp.open("w", encoding="utf-8") as dst:
+                for line in src:
                     try:
                         if json.loads(line).get("m", 0) >= cut:
-                            keep.append(line)
+                            dst.write(line)
                     except ValueError:
                         continue
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text("".join(keep), encoding="utf-8")
             os.replace(tmp, p)
 
     # ---- 后台线程 ----
@@ -310,6 +458,7 @@ class HeatFeed:
         with self.lock:
             for m in [m for m in self.minutes if m < cut]:
                 del self.minutes[m]
+            self._persisted = {m for m in self._persisted if m >= cut}
 
     # ---- 挂单快照入库 ----
     def _ingest_depth(self, d: dict, now: float, gen: int):
@@ -336,45 +485,73 @@ class HeatFeed:
         with self.lock:
             if gen != self.gen:
                 return
-            row = self.minutes.setdefault(minute, {})
-            for i in range(first, last + 1):
-                cell = row.get(i)
-                if cell is None:
-                    cell = row[i] = [0.0, 0.0, 0]
-                cell[0] += bid_q.get(i, 0.0)
-                cell[1] += ask_q.get(i, 0.0)
-                cell[2] += 1
+            row = self.minutes.get(minute)
+            if row is None:
+                row = _MinuteRow.empty(first, last)
+                self.minutes[minute] = row
+            if isinstance(row, _MinuteRow):
+                row.add_snapshot(first, last, bid_q, ask_q)
+            else:
+                for i in range(first, last + 1):
+                    cell = row.get(i)
+                    if cell is None:
+                        cell = row[i] = [0.0, 0.0, 0]
+                    cell[0] += bid_q.get(i, 0.0)
+                    cell[1] += ask_q.get(i, 0.0)
+                    cell[2] += 1
             self.last_depth = {"t": int(now), "lo": bids[-1][0], "hi": asks[-1][0]}
 
     # ---- 给页面 ----
     def _columns(self, col_sec: int, since: int) -> list:
         """把分钟桶折成列。每个格子给一个带符号的数：正=买单为主，负=卖单为主，绝对值=平均挂单量。"""
-        agg: dict[int, dict[int, list]] = {}
         with self.lock:
+            selected = []
             for m, row in self.minutes.items():
-                if m < since:
+                if m < since or m // col_sec * col_sec < since:
                     continue
-                cs = m // col_sec * col_sec
-                if cs < since:
-                    continue
-                tgt = agg.setdefault(cs, {})
-                for i, (bq, aq, c) in row.items():
-                    t = tgt.get(i)
-                    if t is None:
-                        tgt[i] = [bq, aq, c]
-                    else:
-                        t[0] += bq; t[1] += aq; t[2] += c
+                if isinstance(row, _MinuteRow):
+                    selected.append((m, row.copy()))
+                else:
+                    selected.append((m, {int(i): (float(v[0]), float(v[1]), int(v[2]))
+                                         for i, v in _iter_row(row)}))
+        if not selected:
+            return []
+        lo = hi = None
+        for _, row in selected:
+            for i, _ in _iter_row(row):
+                if lo is None or i < lo:
+                    lo = i
+                if hi is None or i > hi:
+                    hi = i
+        if lo is None or hi is None:
+            return []
+        n = hi - lo + 1
+        agg: dict[int, tuple[array, array, array]] = {}
+        for m, row in selected:
+            cs = m // col_sec * col_sec
+            target = agg.get(cs)
+            if target is None:
+                target = agg[cs] = (array("d", [0.0]) * n,
+                                    array("d", [0.0]) * n,
+                                    array("I", [0]) * n)
+            bids, asks, counts = target
+            for i, (bq, aq, c) in _iter_row(row):
+                k = i - lo
+                bids[k] += bq
+                asks[k] += aq
+                counts[k] += c
         out = []
         for cs in sorted(agg):
+            bids, asks, counts = agg[cs]
             cells = []
-            for i, (bq, aq, c) in agg[cs].items():
+            for k, c in enumerate(counts):
                 if c <= 0:
                     continue
-                b_avg, a_avg = bq / c, aq / c
+                b_avg, a_avg = bids[k] / c, asks[k] / c
                 tot = b_avg + a_avg
                 if tot <= 0:
                     continue
-                cells.append([i, _r3(tot) if b_avg >= a_avg else -_r3(tot)])
+                cells.append([lo + k, _r3(tot) if b_avg >= a_avg else -_r3(tot)])
             out.append({"t": cs, "c": cells})
         return out
 
@@ -414,6 +591,11 @@ class HeatFeed:
 
     def payload(self, tf_sec: int, since: int, price: float | None) -> dict:
         col_sec = max(60, tf_sec // 5)
+        now = int(time.time())
+        since = max(int(since or 0), now - HEAT_PAYLOAD_H * 3600)
+        span = max(0, now - since)
+        if span > HEAT_MAX_COLUMNS * col_sec:
+            col_sec = max(col_sec, int(math.ceil(span / HEAT_MAX_COLUMNS / 60.0)) * 60)
         with self.lock:
             key = f"{self.symbol}:{tf_sec}:{self.gen}:{int(self.started_at)}"
             b, ld, err = self.bin, self.last_depth, self.error
@@ -428,7 +610,9 @@ class HeatFeed:
     def _recent_minutes(self, since: float) -> dict[int, dict]:
         """拷出 since 之后的分钟桶（持锁拷贝，不和入库线程抢）。"""
         with self.lock:
-            return {m: {i: (v[0], v[1], v[2]) for i, v in row.items()}
+            return {m: (row.copy() if isinstance(row, _MinuteRow)
+                        else {int(i): (float(v[0]), float(v[1]), int(v[2]))
+                              for i, v in _iter_row(row)})
                     for m, row in self.minutes.items() if m >= since}
 
     @staticmethod

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -19,7 +20,43 @@ _HISTORY = Path(__file__).resolve().parents[1] / 'episodes_live' / 'derivatives.
 _SUPPORTED = ['5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d']
 _CACHE = {}
 _TTL = 60.0
+_CACHE_MAX = 8
+_CACHE_LOCK = threading.Lock()
 _max_pain = opt.max_pain
+
+
+def _cache_get(key, now_ms: int):
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit is None:
+            return None
+        fresh = (
+            0 <= now_ms - hit["observed_at_ms"] < _TTL * 1000
+            and all(term["expiry_ms"] > now_ms for term in hit["options"]["expiries"])
+        )
+        if not fresh:
+            _CACHE.pop(key, None)
+            return None
+        return deepcopy(hit)
+
+
+def _cache_put(key, data: dict, now_ms: int) -> None:
+    with _CACHE_LOCK:
+        _CACHE[key] = deepcopy(data)
+        for old_key, old in list(_CACHE.items()):
+            try:
+                expired = now_ms - old["observed_at_ms"] >= _TTL * 1000
+            except (KeyError, TypeError):
+                expired = True
+            if expired:
+                _CACHE.pop(old_key, None)
+        if len(_CACHE) > _CACHE_MAX:
+            ordered = sorted(
+                _CACHE.items(),
+                key=lambda item: item[1].get("observed_at_ms", 0),
+            )
+            for old_key, _ in ordered[:- _CACHE_MAX]:
+                _CACHE.pop(old_key, None)
 
 
 def _period(interval):
@@ -147,10 +184,9 @@ def snapshot_data(symbol: str, interval: str) -> dict:
     period = _period(interval)
     key = mapping['symbol'], period
     now = int(time.time()*1000)
-    hit = _CACHE.get(key)
-    if hit and 0 <= now-hit['observed_at_ms'] < _TTL*1000 and all(
-            term['expiry_ms'] > now for term in hit['options']['expiries']):
-        return deepcopy(hit)
+    hit = _cache_get(key, now)
+    if hit is not None:
+        return hit
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = pool.submit(_futures, mapping['futures'], period)
         options = pool.submit(_options, mapping['options'])
@@ -175,7 +211,7 @@ def snapshot_data(symbol: str, interval: str) -> dict:
             missing.append('oi_history.persistence')
     data['text'] = _text(data)
     if mapping['futures'] or mapping['options']:
-        _CACHE[key] = deepcopy(data)
+        _cache_put(key, data, now)
     return data
 
 

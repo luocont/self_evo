@@ -803,6 +803,14 @@ class BinanceExecutionBridge:
         with self._lock:
             self._state["version"] = 2
             self._state["updated_at"] = time.time()
+            episodes = self._state.get("episodes")
+            if isinstance(episodes, dict) and len(episodes) > 100:
+                ordered = sorted(
+                    episodes.items(),
+                    key=lambda item: item[1].get("updated_at", 0)
+                    if isinstance(item[1], dict) else 0,
+                )
+                self._state["episodes"] = dict(ordered[-100:])
             try:
                 self.state_file.parent.mkdir(parents=True, exist_ok=True)
                 try:

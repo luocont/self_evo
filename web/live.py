@@ -37,8 +37,10 @@ from . import binance_broker as BNB
 ROOT = C.ROOT
 LIVE_EP_DIR = ROOT / "episodes_live"
 LIVE_CARDS_DIR = ROOT / "knowledge" / "cards_live"
-BOOT_M15 = 600
-BOOT_H1 = 300
+BOOT_M15 = 400
+BOOT_H1 = 200
+HISTORY_KEEP = 20
+STREAM_LOG_KEEP = 6
 POLL_SEC = 1.5
 MAX_CATCHUP = 8          # 较长积压仅补算已有订单，不追发过期信号
 
@@ -352,6 +354,12 @@ class LiveEngine:
         for thread in self._threads:
             if thread is not threading.current_thread():
                 thread.join(max(0, deadline - time.monotonic()))
+        if self.runner is not None:
+            try:
+                with self.lock:
+                    self._save_active()
+            except Exception:
+                _LOG.warning("停止前保存模拟局检查点失败", exc_info=True)
 
     @property
     def _feed(self):
@@ -502,7 +510,7 @@ class LiveEngine:
             cur["done"] = True
             if cur["reasoning"] or cur["content"]:
                 self.stream_log.append(dict(cur))
-                self.stream_log = self.stream_log[-12:]
+                self.stream_log = self.stream_log[-STREAM_LOG_KEEP:]
             self.stream_cond.notify_all()
 
     def _capture_loop(self):
@@ -1524,7 +1532,7 @@ class LiveEngine:
                 self._save_pending()
             self.history = [h for h in self.history if h['episode_id'] != ep.episode_id]
             self.history.append(self._summary(d))
-            self.history = self.history[-30:]
+            self.history = self.history[-HISTORY_KEEP:]
             self.runner = None
             self._save_active()
 
@@ -1583,7 +1591,7 @@ class LiveEngine:
         files = [p for p in LIVE_EP_DIR.glob(prefix + '*.json') if p.stem[len(prefix):].isdigit()]
         if self.instance_id == 'm1':
             files.extend(p for p in LIVE_EP_DIR.glob('live_*.json') if p.stem[5:].isdigit())
-        files = sorted(files, key=lambda p: p.stat().st_mtime_ns)[-20:]
+        files = sorted(files, key=lambda p: p.stat().st_mtime_ns)[-HISTORY_KEEP:]
         for p in files:
             try:
                 self.history.append(self._summary(json.loads(p.read_text(encoding="utf-8"))))

@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import inspect
 import math
+import os
 import pandas as pd
 from . import llm, prompt as P, config as C
 from .engine import ZonePlan, BarDecision, EpisodeState
@@ -39,18 +40,34 @@ class AIDecider:
 
     def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
         options = {"candidate_parser": _parse_plan_json} if phase == "plan" else {}
+        sink = None
         if self.stream_factory is not None:
             # 同一根 K 线内的多次调用（空输出重试 / TP1 重挑 / 区间重画）并进一段，
             # 由 _begin_turn/_end_turn 控制段边界；这里只在重试时插一个分隔标记。
             sink = self.stream_factory(phase, self._turn_try)
             self._turn_try += 1
+            if os.environ.get("TRADER_AI_SUBPROCESS", "0").strip().lower() in {"1", "true", "yes", "on"}:
+                from . import llm_isolated
+                return llm_isolated.chat_stream(system, user, max_tokens=max_tokens,
+                                                temperature=self.temp, on_piece=sink,
+                                                diagnostics=diagnostics, **options)
             return llm.chat_stream(system, user, max_tokens=max_tokens,
                                    temperature=self.temp, on_piece=sink,
                                    diagnostics=diagnostics, **options)
         if self.stream_sink is not None:
+            if os.environ.get("TRADER_AI_SUBPROCESS", "0").strip().lower() in {"1", "true", "yes", "on"}:
+                from . import llm_isolated
+                return llm_isolated.chat_stream(system, user, max_tokens=max_tokens,
+                                                temperature=self.temp, on_piece=self.stream_sink,
+                                                diagnostics=diagnostics, **options)
             return llm.chat_stream(system, user, max_tokens=max_tokens,
                                    temperature=self.temp, on_piece=self.stream_sink,
                                    diagnostics=diagnostics, **options)
+        if os.environ.get("TRADER_AI_SUBPROCESS", "0").strip().lower() in {"1", "true", "yes", "on"}:
+            from . import llm_isolated
+            return llm_isolated.chat_stream(system, user, max_tokens=max_tokens,
+                                            temperature=self.temp, diagnostics=diagnostics,
+                                            **options)
         return llm.chat(system, user, max_tokens=max_tokens, temperature=self.temp,
                         diagnostics=diagnostics, **options)
 
