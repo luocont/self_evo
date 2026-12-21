@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=23" />
+  <link rel="stylesheet" href="/static/style.css?v=24" />
   <script src="/static/vendor/lightweight-charts.js"></script>
 </head>
 <body>
@@ -120,6 +120,7 @@
               <span><b class="vl" style="--c:var(--ev-exit)"></b>出场</span>
               <span class="lg-heat" id="lgHeat"><i class="heat-sw"></i>挂单热力</span>
               <span class="lg-vp" id="lgVp"><i style="--c:#a78bfa"></i>成交量分布</span>
+              <span class="lg-cards" id="lgCards" title="点击显示 / 隐藏经验卡来源时间段"><i style="--c:#fbbf24"></i>经验卡区间 <b id="cardRangeCount">0</b></span>
             </div>
             <div class="ph-actions">
               <button class="icon-btn" id="fitBtn" title="回到最新一根">
@@ -134,6 +135,7 @@
             <canvas class="heat" id="m15Heat"></canvas>
             <div class="chart" id="m15Chart"></div>
             <canvas class="overlay" id="m15Overlay"></canvas>
+            <div class="card-range-tip" id="cardRangeTip" hidden></div>
           </div>
         </div>
 
@@ -259,6 +261,6 @@
   <div class="toast" id="toast"></div>
 
   <script src="/static/bg.js?v=1"></script>
-  <script src="/static/app.js?v=65"></script>
+  <script src="/static/app.js?v=66"></script>
 </body>
 </html>

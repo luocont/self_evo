@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 
 from sim import config as C
 from sim.config import CYCLES
-from web.card_browser import browse_cards
+from web.card_browser import browse_cards, card_ranges
 from web.live import LiveEngine, saved_market
 from web import binance_broker as BNB
 
@@ -141,6 +141,16 @@ def api_experience_cards(source: str = "backtest", cycle: str = CYCLES[0], page:
     if source not in ("backtest", "live") or cycle not in CYCLES:
         return JSONResponse({"error": "无效的经验卡来源或市场周期"}, status_code=400)
     return JSONResponse(browse_cards(source, cycle, page), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/experience-card-ranges")
+def api_experience_card_ranges(source: str = "", symbol: str = "", interval: str = ""):
+    cards = card_ranges(
+        source=source or None,
+        symbol=symbol or None,
+        interval=interval or None,
+    )
+    return JSONResponse({"cards": cards}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/binance-pnl")

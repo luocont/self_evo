@@ -25,6 +25,7 @@
   };
   const hm = t => { const d = new Date(t * 1000); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
   const mdhm = t => { const d = new Date(t * 1000); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm(t)}`; };
+  const ymdhm = t => { const d = new Date(t * 1000); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm(t)}`; };
   const fx = (v, d = 2) => (v === null || v === undefined || v === 0 || isNaN(v)) ? "—" : Number(v).toFixed(d);
   const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 
@@ -128,6 +129,9 @@
 
   let barTimes = new Set();
   let lastM15Len = 0, lastM15T = 0, firstLoad = true, lastBarT = 0, lastMarket = "";
+  let cardRanges = [], cardRangesSeq = 0, lastCardRangeAt = 0;
+  let showCardRanges = localStorage.getItem("showCardRanges") !== "0";
+  let hoveredCardIds = new Set(), focusedCardId = "";
 
   // 每次换市场或变更品种/周期都开启新一代视图，旧请求即使晚到也不能覆盖它。
   let view = new AbortController(), activeId = null, stream = null, mutating = false;
@@ -150,6 +154,95 @@
       if (!signal.aborted && key === '/api/state') setAi({ err: '服务未连接' });
     } finally {
       if (pendingReads.get(key) === signal) pendingReads.delete(key);
+    }
+  }
+
+  function syncCardRangeUI() {
+    const countEl = $("cardRangeCount");
+    if (countEl) countEl.textContent = cardRanges.length;
+    const lg = $("lgCards");
+    if (lg) {
+      lg.classList.toggle("off", !showCardRanges);
+      lg.title = showCardRanges
+        ? "点击隐藏经验卡来源时间段；悬停 K 线可查看覆盖该时段的经验卡"
+        : "点击显示经验卡来源时间段";
+    }
+    if (!showCardRanges) {
+      hoveredCardIds.clear();
+      const tip = $("cardRangeTip");
+      if (tip) tip.hidden = true;
+    }
+    renderCardRangeList();
+  }
+
+  function renderCardRangeList() {
+    const box = $("cardRangeList");
+    if (!box) return;
+    if (!cardRanges.length) {
+      box.innerHTML = `<div class="crl-note">当前市场暂无带时间信息的经验卡。</div>`;
+      return;
+    }
+    const rows = cardRanges.slice().reverse().map(c => {
+      const color = CYCLE_COLOR[c.cycle] || "#fbbf24";
+      const bars = c.context_start_time && c.decision_time && c.interval_sec
+        ? Math.round((c.decision_time - c.context_start_time) / c.interval_sec) : null;
+      const action = ACT[c.action] || c.action || "—";
+      return `<tr data-card-id="${esc(c.id)}"${focusedCardId === c.id ? ' class="focus"' : ""}>
+        <td class="crl-id" title="${esc(c.id)}">${esc(c.id)}</td>
+        <td><span style="color:${color}">●</span> ${esc(c.cycle)}</td>
+        <td>${esc(action)}${c.outcome ? " · " + esc(c.outcome) : ""}</td>
+        <td class="crl-range" title="${ymdhm(c.context_start_time)} → ${ymdhm(c.decision_time)}">${mdhm(c.context_start_time)} → ${mdhm(c.decision_time)}${bars ? `（${bars}×${esc(c.interval)}）` : ""}</td>
+        <td class="crl-time" title="${ymdhm(c.decision_time)}">${mdhm(c.decision_time)}</td>
+      </tr>`;
+    }).join("");
+    box.innerHTML = `<details${cardRanges.length <= 6 ? " open" : ""}><summary>当前市场经验卡来源时间段（${cardRanges.length} 张）</summary>
+      <div class="crl-note">样本区间为经验卡实际读取的 ${cardRanges[0]?.interval || ""} K 线上下文；点击一行可定位到对应区间。</div>
+      <div class="crl-wrap"><table><thead><tr><th>卡片</th><th>周期</th><th>动作 / 结果</th><th>来源样本区间</th><th>决策时点</th></tr></thead>
+      <tbody>${rows}</tbody></table></div></details>`;
+    box.querySelectorAll("tr[data-card-id]").forEach(row => {
+      row.onclick = () => focusCardRange(row.dataset.cardId);
+    });
+  }
+
+  function focusCardRange(id) {
+    const card = cardRanges.find(c => c.id === id);
+    if (!card) return;
+    focusedCardId = focusedCardId === id ? "" : id;
+    renderCardRangeList();
+    if (focusedCardId && lastM15Bars.length) {
+      const mid = (card.context_start_time + card.decision_time) / 2;
+      let idx = lastM15Bars.findIndex(b => b.time >= mid);
+      if (idx < 0) idx = lastM15Bars.length - 1;
+      const visible = m15.timeScale().getVisibleLogicalRange?.();
+      const span = visible ? Math.max(40, Math.round(visible.to - visible.from)) : 120;
+      const from = Math.max(0, idx - Math.round(span / 2));
+      m15.timeScale().setVisibleLogicalRange({ from, to: Math.min(lastM15Bars.length + 14, from + span) });
+    }
+    if (focusedCardId) setTimeout(() => {
+      if (focusedCardId === id) { focusedCardId = ""; renderCardRangeList(); }
+    }, 8000);
+  }
+
+  async function loadCardRanges(force = false) {
+    if (!S || S.booting || view.signal.aborted) return;
+    const now = Date.now();
+    if (!force && now - lastCardRangeAt < 60000) return;
+    lastCardRangeAt = now;
+    const current = view, seq = ++cardRangesSeq;
+    const wanted = { source: S.source || "", symbol: S.symbol || "", interval: S.interval || "" };
+    const query = new URLSearchParams(wanted).toString();
+    try {
+      const res = await fetch(`/api/experience-card-ranges?${query}`, { cache: "no-store", signal: current.signal });
+      const data = await res.json();
+      if (!res.ok || current !== view || current.signal.aborted || seq !== cardRangesSeq) return;
+      if (!S || S.source !== wanted.source || S.symbol !== wanted.symbol || S.interval !== wanted.interval) return;
+      cardRanges = Array.isArray(data.cards) ? data.cards : [];
+      syncCardRangeUI();
+    } catch (e) {
+      if (!current.signal.aborted && seq === cardRangesSeq) {
+        cardRanges = [];
+        syncCardRangeUI();
+      }
     }
   }
 
@@ -201,6 +294,7 @@
       lastFormingH1 = d.forming_h1;
       if (subMode === "htf") h1c.update(d.forming_h1);
     }
+    loadCardRanges();
   }
 
   function startMarket(key) {
@@ -215,6 +309,12 @@
     curPlan = null;
     HEAT = null;
     tlSig = "";
+    cardRangesSeq++;
+    cardRanges = [];
+    hoveredCardIds.clear();
+    focusedCardId = "";
+    lastCardRangeAt = 0;
+    syncCardRangeUI();
   }
 
   /* ---------- 价位线（挂单/持仓）与事件标记 ---------- */
@@ -270,6 +370,35 @@
   /* ---------- 覆盖层：区间带 + 事件竖线 ---------- */
   const ov = $("m15Overlay"), octx = ov.getContext("2d");
   let curPlan = null;
+
+  function timeToCoord(t, stepSec) {
+    const bars = lastM15Bars;
+    if (!bars.length || t === null || t === undefined) return null;
+    const ts = m15.timeScale();
+    let x = ts.timeToCoordinate(t);
+    if (x !== null) return x;
+    let lo = 0, hi = bars.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (bars[mid].time < t) lo = mid + 1; else hi = mid;
+    }
+    const spacing = ts.options().barSpacing || 8;
+    const step = stepSec || 300;
+    if (lo === 0) {
+      const x0 = ts.timeToCoordinate(bars[0].time);
+      return x0 === null ? null : x0 - ((bars[0].time - t) / step) * spacing;
+    }
+    if (lo >= bars.length) {
+      const xl = ts.timeToCoordinate(bars[bars.length - 1].time);
+      return xl === null ? null : xl + ((t - bars[bars.length - 1].time) / step) * spacing;
+    }
+    const xa = ts.timeToCoordinate(bars[lo - 1].time);
+    const xb = ts.timeToCoordinate(bars[lo].time);
+    if (xa === null || xb === null) return null;
+    const frac = (t - bars[lo - 1].time) / Math.max(1, bars[lo].time - bars[lo - 1].time);
+    return xa + frac * (xb - xa);
+  }
+
   function drawOverlay() {
     const box = ov.getBoundingClientRect(), dpr = devicePixelRatio || 1;
     if (ov.width !== Math.round(box.width * dpr) || ov.height !== Math.round(box.height * dpr)) {
@@ -281,6 +410,43 @@
     const paneH = box.height - m15.timeScale().height();
     octx.save(); octx.beginPath(); octx.rect(0, 0, paneW, paneH); octx.clip();
     octx.font = "600 10.5px JetBrains Mono, monospace";
+
+    if (showCardRanges && cardRanges.length && lastM15Bars.length) {
+      for (const c of cardRanges) {
+        if (c.context_start_time == null || c.decision_time == null) continue;
+        const step = c.interval_sec || 300;
+        const x1 = timeToCoord(c.context_start_time, step);
+        const xd = timeToCoord(c.decision_time, step);
+        const xe = c.end_time != null ? timeToCoord(c.end_time, step) : xd;
+        if (x1 === null || xd === null) continue;
+        const color = CYCLE_COLOR[c.cycle] || "#fbbf24";
+        const active = hoveredCardIds.has(c.id) || focusedCardId === c.id;
+        const left = Math.min(x1, xd), width = Math.max(1, Math.abs(xd - x1));
+        octx.globalAlpha = active ? 0.18 : 0.045;
+        octx.fillStyle = color;
+        octx.fillRect(left, 0, width, paneH);
+        if (xe !== null && xe > xd) {
+          octx.globalAlpha = active ? 0.09 : 0.022;
+          octx.fillRect(xd, 0, xe - xd, paneH);
+        }
+        octx.strokeStyle = color;
+        octx.lineWidth = active ? 1.6 : 1;
+        octx.globalAlpha = active ? 0.95 : 0.28;
+        octx.beginPath(); octx.moveTo(x1, 0); octx.lineTo(x1, paneH); octx.stroke();
+        if (active) {
+          octx.globalAlpha = 0.95;
+          octx.setLineDash([4, 4]);
+          octx.beginPath(); octx.moveTo(xd, 0); octx.lineTo(xd, paneH); octx.stroke();
+          octx.setLineDash([]);
+        }
+        if (active) {
+          octx.globalAlpha = 1;
+          octx.fillStyle = color;
+          octx.fillRect(left, 0, Math.max(2, width), 3);
+        }
+      }
+      octx.globalAlpha = 1;
+    }
 
     if (curPlan) {
       const band = (b, color, label, price) => {
@@ -321,6 +487,46 @@
     requestAnimationFrame(drawOverlay);
   }
   requestAnimationFrame(drawOverlay);
+
+  function renderCardRangeTip(param) {
+    const tip = $("cardRangeTip");
+    if (!tip) return;
+    const t = param && param.point && param.time != null ? Number(param.time) : NaN;
+    if (!showCardRanges || !cardRanges.length || !Number.isFinite(t)) {
+      tip.hidden = true;
+      hoveredCardIds.clear();
+      return;
+    }
+    const hits = cardRanges.filter(c =>
+      c.context_start_time != null && c.decision_time != null &&
+      t >= c.context_start_time && t <= (c.end_time ?? c.decision_time)
+    ).sort((a, b) => b.decision_time - a.decision_time);
+    hoveredCardIds = new Set(hits.map(c => c.id));
+    if (!hits.length) { tip.hidden = true; return; }
+    const shown = hits.slice(0, 6);
+    const html = `<div class="crt-head">经验卡来源时间段 · 命中 ${hits.length} 张</div>` + shown.map(c => {
+      const color = CYCLE_COLOR[c.cycle] || "#fbbf24";
+      const bars = c.context_start_time && c.interval_sec
+        ? Math.round((c.decision_time - c.context_start_time) / c.interval_sec) : null;
+      const action = ACT[c.action] || c.action || "—";
+      return `<div class="crt-card">
+        <div class="crt-title"><i style="background:${color}"></i>${esc(c.cycle)} · ${esc(c.id)}</div>
+        <div class="crt-row">来源样本 <b>${ymdhm(c.context_start_time)} → ${ymdhm(c.decision_time)}</b></div>
+        <div class="crt-row">决策时点 <b>${ymdhm(c.decision_time)}</b>${bars ? `（${bars}×${esc(c.interval)}）` : ""}</div>
+        <div class="crt-row">整局结束 <b>${c.end_time ? ymdhm(c.end_time) : "—"}</b> · ${esc(action)}${c.outcome ? " · " + esc(c.outcome) : ""}</div>
+      </div>`;
+    }).join("") + (hits.length > shown.length ? `<div class="crt-row">还有 ${hits.length - shown.length} 张，请在设置 → 经验卡库查看全部。</div>` : "");
+    tip.innerHTML = html;
+    tip.hidden = false;
+    const rect = ov.parentElement.getBoundingClientRect();
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    let left = param.point.x + 14, top = param.point.y + 14;
+    if (left + tw > rect.width - 8) left = param.point.x - tw - 14;
+    if (top + th > rect.height - 8) top = param.point.y - th - 14;
+    tip.style.left = Math.max(8, left) + "px";
+    tip.style.top = Math.max(8, top) + "px";
+  }
+  m15.subscribeCrosshairMove(renderCardRangeTip);
 
   /* ---------- 挂单热力图 + 成交量分布（画在 K 线下面，K 线透明所以能透出来） ---------- */
   const hv = $("m15Heat"), hctx = hv.getContext("2d");
@@ -454,6 +660,11 @@
   }
   requestAnimationFrame(drawHeat);
   applyHeatToggle();
+  $("lgCards").onclick = () => {
+    showCardRanges = !showCardRanges;
+    localStorage.setItem(displayKey("showCardRanges"), showCardRanges ? "1" : "0");
+    syncCardRangeUI();
+  };
 
   /* ---------------- 状态 ---------------- */
   let lastPrice = null, S = null;
@@ -476,7 +687,9 @@
     const preference = key => localStorage.getItem(displayKey(key)) ?? localStorage.getItem(key);
     subMode = preference('subMode') === 'htf' ? 'htf' : 'vol';
     showHeat = preference('showHeat') !== '0'; showVP = preference('showVP') !== '0';
+    showCardRanges = preference('showCardRanges') !== '0';
     applySubMode();
+    syncCardRangeUI();
     heatSig = ''; hctx.clearRect(0, 0, hv.width, hv.height); octx.clearRect(0, 0, ov.width, ov.height);
     liveSeg = null; segs.clear(); setLive(false); streamAtBottom = true;
     pane.innerHTML = '<div class="stream-empty" id="streamEmpty">等待当前市场的分析…</div>';
@@ -688,7 +901,7 @@
       connectStream();
       reloadIfSettings();
     }
-    if (ready) { loadBars(); loadHeat(); }
+    if (ready) { loadBars(); loadHeat(); loadCardRanges(true); }
     updateFeedDialog(s);
     if (!isBinanceSource(s.source) || s.booting) HEAT = null;
     if (s.booting) {
@@ -1275,10 +1488,11 @@
         if (id === requestId && summary.isConnected) summary.textContent = "读取经验卡失败，请点击刷新重试。";
       }
     };
-    $("refreshCards").onclick = load;
+    $("refreshCards").onclick = () => { load(); loadCardRanges(true); };
     const supportBtn = $("supportAuthor");
     if (supportBtn) supportBtn.onclick = showSupportDialog;
     load();
+    if (S && !S.booting) loadCardRanges(true);
   }
 
   function showSupportDialog() {
@@ -1363,6 +1577,7 @@
       <div class="card experience-cards"><div class="card-h"><span class="card-t">CARDS · 经验卡库</span>
         <button type="button" class="icon-btn" id="refreshCards">刷新</button></div>
         <div id="cardsSummary" class="cards-summary" role="status">正在读取经验卡…</div>
+        <div id="cardRangeList" class="cards-range-list"></div>
         <button type="button" class="support-btn" id="supportAuthor">支持作者 · 获取完整经验库</button>
       </div>
 

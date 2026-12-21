@@ -235,6 +235,9 @@ button { font: inherit; color: inherit; }
 .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); flex: 1; }
 .legend i { display: inline-block; width: 12px; height: 2px; background: var(--c); vertical-align: middle; margin-right: 4px; box-shadow: 0 0 6px var(--c); }
 .legend b.vl { display: inline-block; width: 2px; height: 11px; background: var(--c); vertical-align: middle; margin-right: 4px; }
+.legend .lg-cards { cursor: pointer; user-select: none; }
+.legend .lg-cards b { color: #fbbf24; font: 600 10px var(--mono); margin-left: 2px; }
+.legend .lg-cards:hover { color: #fde68a; }
 .ph-actions { display: flex; gap: 6px; margin-left: auto; }
 .icon-btn {
   display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 11px; border-radius: 8px; cursor: pointer;
@@ -255,6 +258,18 @@ button { font: inherit; color: inherit; }
 .chart { position: absolute; inset: 0; }
 .overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
 .heat { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
+.card-range-tip {
+  position: absolute; z-index: 5; width: max-content; max-width: 390px; padding: 8px 10px; border-radius: 9px;
+  pointer-events: none; font-size: 11px; line-height: 1.55; color: #dbe7f4;
+  border: 1px solid rgba(251,191,36,.38); background: rgba(8,14,24,.95);
+  box-shadow: 0 10px 30px rgba(0,0,0,.38);
+}
+.card-range-tip .crt-head { font-size: 10px; color: #94a3b8; margin-bottom: 4px; letter-spacing: .02em; }
+.card-range-tip .crt-card { padding: 5px 0; border-top: 1px solid rgba(251,191,36,.16); }
+.card-range-tip .crt-title { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; font-weight: 700; color: #fde68a; }
+.card-range-tip .crt-title i { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.card-range-tip .crt-row { color: #9fb0c3; white-space: nowrap; }
+.card-range-tip .crt-row b { color: #e8f0fb; font-weight: 500; }
 .legend .heat-sw { width: 20px; height: 8px; border-radius: 2px; background: linear-gradient(90deg, #ff5c7a, #0e7490 50%, #5eead4); box-shadow: none; }
 .legend .off { opacity: .35; text-decoration: line-through; }
 
@@ -435,6 +450,20 @@ details.blk pre { margin: 0; padding: 10px; max-height: 420px; overflow: auto; w
 .cards-summary caption { text-align: left; margin: 0 0 6px; }
 .cards-summary th, .cards-summary td { padding: 6px 5px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .cards-summary th:first-child { text-align: left; font-weight: 500; }
+.cards-range-list { margin-top: 8px; font-size: 11px; color: var(--muted); }
+.cards-range-list details { border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; background: rgba(255,255,255,.015); }
+.cards-range-list summary { cursor: pointer; color: var(--accent); outline: none; }
+.cards-range-list .crl-note { margin: 6px 0 4px; color: var(--muted); font-size: 10.5px; }
+.cards-range-list .crl-wrap { max-height: 280px; overflow: auto; }
+.cards-range-list table { width: 100%; border-collapse: collapse; text-align: left; }
+.cards-range-list th, .cards-range-list td { padding: 5px 4px; border-bottom: 1px solid rgba(120,190,235,.08); white-space: nowrap; }
+.cards-range-list th { color: var(--muted); font-weight: 500; }
+.cards-range-list tr[data-card-id] { cursor: pointer; }
+.cards-range-list tr[data-card-id]:hover td { background: rgba(251,191,36,.07); }
+.cards-range-list tr.focus td { background: rgba(251,191,36,.14); }
+.cards-range-list .crl-id { max-width: 120px; overflow: hidden; text-overflow: ellipsis; color: #cbd5e1; font-family: var(--mono); }
+.cards-range-list .crl-range { font-family: var(--mono); color: #fde68a; }
+.cards-range-list .crl-time { font-family: var(--mono); color: #9fb0c3; }
 .stepper { display: inline-flex; align-items: center; gap: 8px; }
 .stepper button { width: 26px; height: 26px; border-radius: 7px; cursor: pointer; font: 700 15px var(--mono); color: var(--accent); border: 1px solid rgba(94,234,212,.3); background: linear-gradient(180deg, rgba(94,234,212,.1), rgba(94,234,212,.02)); transition: background .15s, border-color .15s; }
 .stepper button:hover { background: rgba(94,234,212,.2); border-color: rgba(94,234,212,.6); }
