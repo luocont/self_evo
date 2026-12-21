@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import queue
+import tempfile
 import threading
 import time
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
@@ -169,6 +170,11 @@ def load_config(path: Path | None = None) -> dict:
     except (TypeError, ValueError):
         leverage = 5
     leverage = min(max(leverage, 1), 125)
+    try:
+        next_leverage = int(raw.get("next_leverage", leverage))
+    except (TypeError, ValueError):
+        next_leverage = leverage
+    next_leverage = min(max(next_leverage, 1), 125)
     default_max_stop = min(MAX_MARGIN_RISK_PCT / leverage, 0.5)
     raw_max_stop = raw.get("max_stop_pct")
     if raw_max_stop in (None, ""):
@@ -200,6 +206,7 @@ def load_config(path: Path | None = None) -> dict:
         "testnet": testnet,
         "margin_usdt": margin,
         "leverage": leverage,
+        "next_leverage": next_leverage,
         "max_stop_pct": max_stop_pct,
         "symbol": symbol,
         "base": base,
@@ -867,6 +874,8 @@ class BinanceExecutionBridge:
             )
         self._client = BinanceClient(self.config) if self.configured else None
         self._lock = threading.RLock()
+        self._config_lock = threading.Lock()
+        self._leverage_lock = threading.Lock()
         self._start_lock = threading.Lock()
         self._queue: queue.Queue[dict] = queue.Queue()
         self._worker: threading.Thread | None = None
@@ -877,6 +886,7 @@ class BinanceExecutionBridge:
         self._market = self.config.get("symbol") or "SOLUSDT"
         self._instruments: dict[str, dict] = {}
         self._last_refresh_log = 0.0
+        self._last_leverage_promote_error = 0.0
         self._last_protect_recovery: tuple[float, str] = (0.0, "")
         self._state = self._load_state()
         self._status = {
@@ -907,7 +917,9 @@ class BinanceExecutionBridge:
             "tp1_order_id": "",
             "tp2_order_id": "",
             "leverage": self.config.get("leverage"),
+            "next_leverage": self.config.get("next_leverage", self.config.get("leverage")),
             "account_leverage": None,
+            "leverage_sync_error": "",
             "margin_usdt": self.config.get("margin_usdt"),
             "base_margin_usdt": self.config.get("margin_usdt"),
             "planned_margin_usdt": self.config.get("margin_usdt"),
@@ -1040,6 +1052,8 @@ class BinanceExecutionBridge:
                     "usdt_avail": out.get("usdt_available"),
                     "usdt_eq": out.get("usdt_equity"),
                 }
+            out["leverage"] = int(self.config.get("leverage", 5))
+            out["next_leverage"] = self._desired_next_leverage()
         plan = self._margin_plan(
             out.get("symbol") or self._market,
             account=account,
@@ -1047,11 +1061,214 @@ class BinanceExecutionBridge:
         )
         out.update(self._margin_status_fields(plan))
         out["last_error"] = (
-            out.get("order_error") or out.get("refresh_error") or self.config_error or ""
+            out.get("order_error") or out.get("refresh_error")
+            or out.get("leverage_sync_error") or self.config_error or ""
         )
         out["events_pending"] = pending
         out["queue_size"] = self._queue.qsize()
         return out
+
+    def _persist_config_updates(self, updates: dict) -> None:
+        path = Path(self.config_file)
+        cleaned = {str(k): int(v) if k in {"leverage", "next_leverage"} else v
+                   for k, v in updates.items()}
+        with self._config_lock:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = {}
+            if not isinstance(raw, dict):
+                raw = {}
+            raw.update(cleaned)
+            try:
+                mode = path.stat().st_mode & 0o777
+            except OSError:
+                mode = 0o600
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+            )
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(raw, ensure_ascii=False, indent=2))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.chmod(tmp, mode)
+                except OSError:
+                    pass
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        with self._lock:
+            self.config.update(cleaned)
+
+    def _desired_next_leverage(self) -> int:
+        try:
+            value = int(self.config.get(
+                "next_leverage", self.config.get("leverage", 5)
+            ))
+        except (TypeError, ValueError):
+            value = int(self.config.get("leverage", 5) or 5)
+        return min(max(value, 1), 125)
+
+    def _episode_leverage(self, episode_id: str, *, position: dict | None = None,
+                          prefer_next: bool = False) -> int:
+        episode = self._episode_state(episode_id)
+        try:
+            recorded = int(episode.get("leverage"))
+        except (TypeError, ValueError):
+            recorded = 0
+        if recorded > 0:
+            return recorded
+        if position is not None and position.get("leverage") is not None:
+            try:
+                actual = int(round(float(position["leverage"])))
+                if actual > 0:
+                    return actual
+            except (TypeError, ValueError):
+                pass
+        if prefer_next:
+            return self._desired_next_leverage()
+        return int(self.config.get("leverage", 5) or 5)
+
+    def _sync_active_leverage_to_status(self, leverage: int, *,
+                                        account_leverage: int | None = None) -> None:
+        with self._lock:
+            update = {
+                "leverage": int(leverage),
+                "next_leverage": self._desired_next_leverage(),
+                "leverage_sync_error": "",
+            }
+            if account_leverage is not None:
+                update["account_leverage"] = float(account_leverage)
+            self._status.update(update)
+
+    def set_next_leverage(self, leverage: object) -> dict:
+        try:
+            parsed = Decimal(str(leverage))
+            if not parsed.is_finite() or parsed != parsed.to_integral_value():
+                raise ValueError
+            target = int(parsed)
+        except (InvalidOperation, TypeError, ValueError):
+            return {"ok": False, "error": "杠杆倍数必须是 1 到 125 的整数"}
+        if target < 1 or target > 125:
+            return {"ok": False, "error": "杠杆倍数必须是 1 到 125 的整数"}
+        if self._client is None:
+            return {"ok": False, "error": self.config_error or "币安合约未配置"}
+        symbol = self._market
+        with self._leverage_lock:
+            try:
+                position, _ = self._client.position_snapshot(symbol)
+                bridge_orders = self._bridge_orders(symbol)
+                entry_orders = [
+                    row for row in bridge_orders
+                    if _is_entry_clid(row.get("clientOrderId"))
+                ]
+                with self._lock:
+                    active_events = any(
+                        isinstance(event, dict)
+                        and event.get("action") in {"entry", "open"}
+                        and event.get("status") not in _TERMINAL
+                        for event in self._state.get("events", {}).values()
+                    )
+                    open_episodes = any(
+                        isinstance(episode, dict)
+                        and episode.get("opened")
+                        and not episode.get("flat")
+                        for episode in self._state.get("episodes", {}).values()
+                    )
+                can_apply_now = (
+                    position is None
+                    and not entry_orders
+                    and not active_events
+                    and not open_episodes
+                )
+                if can_apply_now:
+                    actual = self._client.ensure_leverage(symbol, target)
+                    self._persist_config_updates({
+                        "leverage": target,
+                        "next_leverage": target,
+                    })
+                    self._sync_active_leverage_to_status(
+                        target, account_leverage=int(actual)
+                    )
+                    _LOG.info("币安合约下次杠杆已立即切换为 %sx", target)
+                    return {
+                        "ok": True,
+                        "applied": True,
+                        "leverage": target,
+                        "next_leverage": target,
+                        "account_leverage": int(actual),
+                        "message": f"杠杆已切换为 {target}x，下次开仓生效",
+                    }
+                self._persist_config_updates({"next_leverage": target})
+                with self._lock:
+                    self._status.update({
+                        "leverage": int(self.config.get("leverage", 5)),
+                        "next_leverage": target,
+                        "leverage_sync_error": "",
+                    })
+                _LOG.info("币安合约下次杠杆已保存为 %sx，等待当前持仓/挂单结束", target)
+                return {
+                    "ok": True,
+                    "applied": False,
+                    "leverage": int(self.config.get("leverage", 5)),
+                    "next_leverage": target,
+                    "account_leverage": self._status.get("account_leverage"),
+                    "message": (
+                        f"已保存下次杠杆 {target}x；当前持仓或挂单结束后"
+                        "自动切换并应用到下一笔交易"
+                    ),
+                }
+            except Exception as exc:
+                return {"ok": False, "error": _safe_error(exc)}
+
+    def _maybe_promote_next_leverage(self, symbol: str, position: dict | None,
+                                     entry_orders: list[dict]) -> int | None:
+        with self._leverage_lock:
+            target = self._desired_next_leverage()
+            active = int(self.config.get("leverage", 5) or 5)
+            if target == active or position is not None or entry_orders:
+                return None
+            with self._lock:
+                active_events = any(
+                    isinstance(event, dict)
+                    and event.get("action") in {"entry", "open"}
+                    and event.get("status") not in _TERMINAL
+                    for event in self._state.get("events", {}).values()
+                )
+                open_episodes = any(
+                    isinstance(episode, dict)
+                    and episode.get("opened")
+                    and not episode.get("flat")
+                    for episode in self._state.get("episodes", {}).values()
+                )
+            if active_events or open_episodes:
+                return None
+            try:
+                actual = int(self._client.ensure_leverage(symbol, target))
+                self._persist_config_updates({
+                    "leverage": target,
+                    "next_leverage": target,
+                })
+                self._sync_active_leverage_to_status(target, account_leverage=actual)
+                self._last_leverage_promote_error = 0.0
+                _LOG.info("币安合约空仓，已自动切换下次杠杆为 %sx", target)
+                return actual
+            except Exception as exc:
+                now = time.monotonic()
+                if now - self._last_leverage_promote_error > 60:
+                    _LOG.warning("币安合约自动切换下次杠杆失败：%s", _safe_error(exc))
+                    self._last_leverage_promote_error = now
+                with self._lock:
+                    self._status["leverage_sync_error"] = _safe_error(exc)
+                return None
 
     def _symbol_trading_income(self, symbol: str) -> Decimal | None:
         income_history = getattr(self._client, "income_history", None)
@@ -1507,6 +1724,11 @@ class BinanceExecutionBridge:
                 self._finalize_flat_episodes(symbol, exchange_flat=True)
             else:
                 self._finalize_flat_episodes(symbol, exchange_flat=False)
+            promoted = self._maybe_promote_next_leverage(
+                symbol, position, entry_orders
+            )
+            if promoted is not None:
+                leverage = promoted
             now = time.time()
             plan = self._margin_plan(symbol, account=balance, allow_fetch=False)
             with self._lock:
@@ -1537,6 +1759,8 @@ class BinanceExecutionBridge:
                         ) else None
                     ),
                     "bridge_open_orders": len(bridge_orders),
+                    "leverage": int(self.config.get("leverage", 5)),
+                    "next_leverage": self._desired_next_leverage(),
                     "account_leverage": leverage,
                     **self._margin_status_fields(plan),
                     "last_refresh_ts": now,
@@ -1766,8 +1990,18 @@ class BinanceExecutionBridge:
         }
         return "bnts" in prefixes and "bnt2" in prefixes
 
-    def _verify_open_settings(self, position: dict) -> None:
+    def _verify_open_settings(self, position: dict,
+                              event: dict | None = None) -> None:
+        episode_id = str((event or {}).get("episode_id") or "")
         target_leverage = int(self.config["leverage"])
+        if episode_id:
+            episode = self._episode_state(episode_id)
+            try:
+                recorded = int(episode.get("leverage"))
+            except (TypeError, ValueError):
+                recorded = 0
+            if recorded > 0:
+                target_leverage = recorded
         actual_leverage = position.get("leverage")
         if (actual_leverage is not None
                 and abs(float(actual_leverage) - target_leverage) > 1e-9):
@@ -1785,7 +2019,7 @@ class BinanceExecutionBridge:
         symbol = event["symbol"]
         episode_id = str(event.get("episode_id") or "")
         try:
-            self._verify_open_settings(position)
+            self._verify_open_settings(position, event)
             return self._ensure_protection(
                 event, position, half_closed=half_closed
             )
@@ -2249,9 +2483,23 @@ class BinanceExecutionBridge:
             entry, spec["sl"],
             context="同向加仓挂单" if is_add else "入场挂单",
         )
+        if is_add:
+            target_leverage = self._episode_leverage(
+                episode_id, position=position
+            )
+        else:
+            target_leverage = self._desired_next_leverage()
         self._client.set_cross_margin(symbol)
-        target_leverage = int(self.config["leverage"])
-        self._client.ensure_leverage(symbol, target_leverage)
+        actual_leverage = self._client.ensure_leverage(symbol, target_leverage)
+        if (not is_add
+                and int(self.config.get("leverage", 0)) != target_leverage):
+            self._persist_config_updates({
+                "leverage": target_leverage,
+                "next_leverage": target_leverage,
+            })
+            self._sync_active_leverage_to_status(
+                target_leverage, account_leverage=int(actual_leverage)
+            )
         plan = self._margin_plan(symbol)
         info = self._instrument(symbol)
         tick = info["tick_size"]
@@ -2279,6 +2527,7 @@ class BinanceExecutionBridge:
         self._set_episode_state(
             episode_id,
             side=side,
+            leverage=target_leverage,
             sl=spec["sl"],
             tp1=spec["tp1"],
             tp2=spec["tp2"],
@@ -2424,13 +2673,22 @@ class BinanceExecutionBridge:
         position = self._client.position(symbol)
         if position is not None:
             if position["side"] == expected_side:
+                episode = self._episode_state(episode_id)
+                if not episode.get("leverage"):
+                    self._set_episode_state(
+                        episode_id,
+                        leverage=int(self.config.get("leverage", 5) or 5),
+                    )
                 self._verify_liquidation_safety(event, position, spec["sl"])
                 protection = self._protect_open_or_close(
                     event, position, half_closed=bool(event.get("half_closed"))
                 )
                 episode = self._episode_state(episode_id)
                 if not episode.get("bridge_units"):
-                    self._set_episode_state(episode_id, bridge_units=1, units=1)
+                    self._set_episode_state(
+                        episode_id, bridge_units=1, units=1,
+                        leverage=episode.get("leverage"),
+                    )
                 return {
                     "status": "already_open",
                     "quantity": float(position["quantity"]),
@@ -2460,9 +2718,17 @@ class BinanceExecutionBridge:
                 "note": "币安入场挂单尚未成交，等待成交后自动补挂止损/止盈",
             }
         self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
-        target_leverage = int(self.config["leverage"])
+        target_leverage = self._desired_next_leverage()
         self._client.set_cross_margin(symbol)
-        self._client.ensure_leverage(symbol, target_leverage)
+        actual_leverage = self._client.ensure_leverage(symbol, target_leverage)
+        if int(self.config.get("leverage", 0)) != target_leverage:
+            self._persist_config_updates({
+                "leverage": target_leverage,
+                "next_leverage": target_leverage,
+            })
+            self._sync_active_leverage_to_status(
+                target_leverage, account_leverage=int(actual_leverage)
+            )
         price = self._client.price(symbol)
         self._verify_stop_risk(price, spec["sl"], context="开仓")
         plan = self._margin_plan(symbol)
@@ -2562,6 +2828,9 @@ class BinanceExecutionBridge:
             raise BinanceBridgeError(
                 f"本地加仓方向 {expected_side} 与币安持仓方向 {position['side']} 不一致"
             )
+        current_leverage = self._episode_leverage(
+            episode_id, position=position
+        )
         recorded_qty = _decimal(episode.get("open_quantity"), "0")
         before_qty = _decimal(position["quantity"], "0")
         if recorded_qty > 0 and before_qty > recorded_qty:
@@ -2573,6 +2842,7 @@ class BinanceExecutionBridge:
                 bridge_units=target_units,
                 units=target_units,
                 side=position["side"],
+                leverage=current_leverage,
                 entry_price=position["avg_px"],
             )
             self._verify_liquidation_safety(event, position, spec["sl"])
@@ -2588,7 +2858,7 @@ class BinanceExecutionBridge:
                 "note": "币安入场挂单已成交，未重复市价加仓",
             }
         self._client.set_cross_margin(symbol)
-        target_leverage = int(self.config["leverage"])
+        target_leverage = current_leverage
         self._client.ensure_leverage(symbol, target_leverage)
         self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
         latest_position = self._client.position(symbol)
@@ -2602,6 +2872,7 @@ class BinanceExecutionBridge:
                     bridge_units=target_units,
                     units=target_units,
                     side=latest_position["side"],
+                    leverage=target_leverage,
                     entry_price=latest_position["avg_px"],
                 )
                 self._verify_liquidation_safety(event, latest_position, spec["sl"])

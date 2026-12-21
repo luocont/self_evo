@@ -1164,8 +1164,8 @@ def test_binance_protect_backfills_open_quantity_for_legacy_state(tmp_path):
 
 
 class FakeRolloverClient(FakeBinanceClient):
-    def __init__(self, *, available="100", equity="100"):
-        super().__init__()
+    def __init__(self, *, available="100", equity="100", **kwargs):
+        super().__init__(**kwargs)
         self.available = Decimal(str(available))
         self.equity = Decimal(str(equity))
         self.income_rows = []
@@ -1262,3 +1262,85 @@ def test_binance_finalize_loss_keeps_base_margin_without_negative_rollover(tmp_p
     assert bridge._state["rollover"]["rollover_profit_usdt"] == pytest.approx(0.0)
     plan = bridge._margin_plan("SOLUSDT")
     assert plan["effective_margin_usdt"] == pytest.approx(10.0)
+
+
+def test_binance_set_next_leverage_flat_applies_immediately(tmp_path):
+    client = FakeRolloverClient(available="100", equity="100")
+    bridge = _bridge(tmp_path, client)
+    result = bridge.set_next_leverage(10)
+    assert result["ok"] is True
+    assert result["applied"] is True
+    assert result["leverage"] == 10
+    assert result["next_leverage"] == 10
+    assert result["account_leverage"] == 10
+    assert ("leverage", "SOLUSDT", 10) in client.calls
+    raw = json.loads((tmp_path / "binance.json").read_text(encoding="utf-8"))
+    assert raw["leverage"] == 10
+    assert raw["next_leverage"] == 10
+    assert bridge.config["leverage"] == 10
+    assert bridge.status()["next_leverage"] == 10
+
+
+def test_binance_set_next_leverage_holding_defers_until_flat(tmp_path):
+    client = FakeRolloverClient(initial_position=_open_position())
+    bridge = _bridge(tmp_path, client)
+    result = bridge.set_next_leverage(20)
+    assert result["ok"] is True
+    assert result["applied"] is False
+    assert result["leverage"] == 5
+    assert result["next_leverage"] == 20
+    assert not any(
+        call[0] == "leverage" and call[2] == 20 for call in client.calls
+    )
+    raw = json.loads((tmp_path / "binance.json").read_text(encoding="utf-8"))
+    assert raw["leverage"] == 5
+    assert raw["next_leverage"] == 20
+
+    client.position_state = None
+    promoted = bridge._maybe_promote_next_leverage("SOLUSDT", None, [])
+    assert promoted == 20
+    assert ("leverage", "SOLUSDT", 20) in client.calls
+    raw = json.loads((tmp_path / "binance.json").read_text(encoding="utf-8"))
+    assert raw["leverage"] == 20
+    assert raw["next_leverage"] == 20
+
+
+def test_binance_new_entry_uses_pending_next_leverage(tmp_path):
+    client = FakeRolloverClient(available="100", equity="100")
+    bridge = _bridge(tmp_path, client)
+    bridge.config["leverage"] = 5
+    bridge.config["next_leverage"] = 10
+    event = {
+        "key": "live_0001:entry:SOLUSDT",
+        "action": "entry",
+        "episode_id": "live_0001",
+        "symbol": "SOLUSDT",
+        "side": "buy",
+        "kind": "limit",
+        "entry": 61.35,
+        "sl": 60.72,
+        "tp1": 62.30,
+        "tp2": 63.00,
+        "clOrdId": "bntEnextlev",
+        "status": "queued",
+        "attempts": 0,
+        "attempted": False,
+        "created_at": 1.0,
+    }
+    result = bridge._sync_entry(event)
+    assert result["status"] == "pending"
+    assert result["quantity"] == "1.62"
+    assert ("leverage", "SOLUSDT", 10) in client.calls
+    assert bridge.config["leverage"] == 10
+    assert bridge._episode_state("live_0001")["leverage"] == 10
+
+
+def test_binance_verify_open_settings_uses_episode_leverage(tmp_path):
+    client = FakeRolloverClient(initial_position=_open_position())
+    bridge = _bridge(tmp_path, client)
+    bridge.config["leverage"] = 5
+    bridge.config["next_leverage"] = 20
+    bridge._state["episodes"]["live_0001"] = {"leverage": 5}
+    bridge._verify_open_settings(
+        _open_position(), {"episode_id": "live_0001"}
+    )

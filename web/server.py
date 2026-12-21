@@ -164,6 +164,21 @@ def api_binance_pnl(force: bool = False):
     )
 
 
+@app.post("/api/binance-leverage")
+async def api_binance_leverage(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
+    leverage = body.get("leverage") if isinstance(body, dict) else None
+    result = await run_in_threadpool(BNB.BRIDGE.set_next_leverage, leverage)
+    return JSONResponse(
+        result,
+        status_code=200 if result.get("ok") else 400,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/api/feishu/test")
 def api_feishu_test(req: Request):
     if req.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":

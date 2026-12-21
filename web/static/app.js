@@ -1545,6 +1545,13 @@
     const cfg = config || await readView('/api/config');
     if (view !== current || !cfg || !matchesView(cfg)) return;
     CFG = cfg;
+    let binanceExec = null;
+    try {
+      const response = await fetch('/api/state', {cache: 'no-store'});
+      const state = response.ok ? await response.json() : null;
+      if (view !== current) return;
+      binanceExec = state && state.binance_execution;
+    } catch {}
     const isBinance = isBinanceSource(CFG.source);
     const isFutures = CFG.source === "binance";
     const isMT5 = CFG.source === "mt5";
@@ -1565,6 +1572,9 @@
     const sa = CFG.sources.map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
     const iv = CFG.intervals.map(x => `<option value="${x}">${x}</option>`).join("");
     const symbolOptions = CFG.presets.map(x => `<option value="${esc(x)}"></option>`).join("");
+    const binanceLeverage = binanceExec ? (binanceExec.next_leverage ?? binanceExec.leverage ?? 5) : 5;
+    const activeLeverage = binanceExec ? (binanceExec.leverage ?? "—") : "—";
+    const accountLeverage = binanceExec ? (binanceExec.account_leverage ?? "—") : "—";
     $("tab-settings").innerHTML = `
       ${activeId ? `<div class="set-hint">当前市场：${esc(sourceNames[CFG.source] || CFG.source)} · ${esc(CFG.symbol)} · ${esc(CFG.interval)}。品种和周期设置只修改此市场。</div>` : ''}
       <div class="card"><div class="card-h"><span class="card-t">ASSIST · AI 辅助数据</span>
@@ -1652,6 +1662,21 @@
         </div>
       </div>
 
+      ${isBinance && binanceExec ? `<div class="card">
+        <div class="card-h"><span class="card-t">BINANCE · 下次杠杆倍数</span>
+          <span class="muted small" id="binanceLevState">当前 ${esc(activeLeverage)}x · 账户 ${esc(accountLeverage)}x</span></div>
+        <div class="settings-item">
+          <div class="set-row"><label for="setBinanceLev">下次杠杆倍数</label>
+            <div style="display:flex;align-items:center;gap:6px">
+              <input class="txt" id="setBinanceLev" type="number" min="1" max="125" step="1"
+                     value="${esc(binanceLeverage)}" style="width:84px;text-align:center">
+              <span>x</span>
+              <button type="button" class="icon-btn" id="saveBinanceLev">保存</button>
+            </div></div>
+          <div class="set-hint">空仓且无挂单时保存后立即切换；有持仓或挂单时只保存为下次杠杆，等当前仓位结束后自动切换，不影响现有仓位。动态保证金规则不变，名义价值 = 有效保证金 × 杠杆倍数。</div>
+          <div class="set-hint" id="binanceLevMsg" role="status"></div>
+        </div></div>` : ""}
+
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上显示</span></div>
         <div class="set-row"><label>副图显示</label>
           <select class="sel w" id="setSub">
@@ -1738,6 +1763,45 @@
       const r = await postCfg({ pyramid_add: control.checked });
       if (r) CFG = r.config; else control.checked = !control.checked;
     };
+    if ($("saveBinanceLev")) {
+      const input = $("setBinanceLev"), msg = $("binanceLevMsg");
+      const saveLeverage = async () => {
+        const leverage = Number(input.value);
+        if (!Number.isInteger(leverage) || leverage < 1 || leverage > 125) {
+          toast("请输入 1 到 125 的整数");
+          input.focus();
+          return;
+        }
+        const button = $("saveBinanceLev");
+        button.disabled = true;
+        msg.textContent = "保存中…";
+        try {
+          const response = await fetch("/api/binance-leverage", {
+            method: "POST", headers: {"content-type": "application/json"},
+            body: JSON.stringify({leverage}),
+          });
+          const data = await response.json();
+          if (!response.ok || !data.ok) throw new Error(data.error || "保存失败");
+          input.value = data.next_leverage ?? leverage;
+          msg.textContent = data.message || "已保存";
+          if ($("binanceLevState")) {
+            $("binanceLevState").textContent = `当前 ${data.leverage ?? "—"}x · 账户 ${data.account_leverage ?? "—"}x`;
+          }
+          toast(data.message || `已设置下次杠杆 ${leverage}x`);
+          loadState();
+        } catch (err) {
+          msg.textContent = err.message || "保存失败";
+          toast(msg.textContent);
+        } finally {
+          const currentButton = $("saveBinanceLev");
+          if (currentButton) currentButton.disabled = false;
+        }
+      };
+      $("saveBinanceLev").onclick = saveLeverage;
+      input.onkeydown = (e) => {
+        if (e.key === "Enter") { e.preventDefault(); saveLeverage(); }
+      };
+    }
     for (const [id, key, available, target, label, message] of [
       ["setOF", "orderflow", isBinance, "binance_spot", "币安现货", "此辅助使用币安合约和期权接口，在币安现货与合约模式下均可开启。"],
       ["setHeatAI", "heat_ai", isBinance, "binance_spot", "币安现货", "挂单热力图和成交量分布需要币安订单簿与成交量数据。"],
