@@ -300,6 +300,7 @@ ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信
 - place_limit：空仓时挂限价开仓单{LIMIT_ADD_HINT}。
 - cancel：撤掉当前挂单。
 - modify：仅持仓时可用，只能将尚未触发的止盈目标向盈利方向延伸。
+- close：仅持仓且进入尾段（第 {CLOSE_FROM} 轮起）时可用；当前 K 线按收盘价平仓、扣除估算成本后的预计净收益为正时，可立即平仓锁盈；其他时候不可用。
 
 开仓/加仓订单类型偏好（反向平仓触发单不受此限）：
 - 趋势周期（极速上涨、极速下跌、上涨通道、下跌通道）：尽量多用突破单（place_stop），等价格顺势突破信号棒高/低点或关键结构确认再成交；尽量少用限价单（place_limit），不要为了拿更好价格或照搬参考资料里的“回调/均线挂限价”而逆势接单，没有清晰突破信号宁可 hold。
@@ -311,7 +312,7 @@ CVD 背离自主判断参考（仅当下方 K 线提供 净量/cvd 时结合价�
 - 看跌顶背离：价格创阶段新高（含上影线）但对应 cvd 未同步创新高、反而回落或净量明显转负，往往说明上方买盘乏力、存在被动抛压吸收。此环境下慎追多或挂多；若当前已有未成交多单且动能转弱，应优先评估 cancel 撤单。
 - 极速单边强趋势中的短暂背离也可能继续被趋势碾压，请结合 20EMA、大周期方向与信号棒形态综合判断，并在 reason 里写清 CVD 是否有背离以及是否影响你的决策。
 
-注意：你不能主动市价平仓。有持仓时，出场靠止盈(tp1/tp2)、止损、反向平仓触发单、或到时间自动平仓。
+注意：默认不能主动市价平仓。只有在第 {CLOSE_FROM} 轮起且持仓浮盈（按当前收盘价平仓、扣除估算成本后的预计净收益为正）时，才允许用 close 按当前收盘价立即平仓锁盈；若仍浮亏则不可 close，继续持有等价格恢复或到第 {MAX_BARS} 轮最终强制超时平仓。其他时候出场靠止盈(tp1/tp2)、止损、反向平仓触发单或超时。
 {ADD_RULE_TEXT}
 持仓期间若给出反向挂单（如持多单时下空单 place_stop/place_limit，或持空单时下多单），系统会自动将其转为当前持仓的反向平仓触发单：价格触及该挂单价即直接平仓结束本局，不会反手开新仓；也可以 cancel 撤掉该平仓挂单。
 成交后原止损永久锁定，不得通过 modify 移动、保本或追踪。即使历史案例做过，也不能照做。
@@ -359,16 +360,58 @@ upper 与 lower 的距离至少要 {MIN_TP1_ATR} 个 ATR（太窄的区间不会
 在 reason 里写清楚：你参考了什么，或者为什么没参考。
 
 只输出一个 JSON，不要任何别的文字：
-{"action":"上面五选一","side":"buy或sell(下单才填)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"upper":当前阻力价,"lower":当前支撑价,"cycle":"当前你判断的周期","reason":"理由"}
-不下单的动作(hold/cancel)把 entry/sl/tp1/tp2 填 0，但 upper/lower 每根都要给真实价位。
+{"action":"上面动作名之一","side":"buy或sell(下单才填)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"upper":当前阻力价,"lower":当前支撑价,"cycle":"当前你判断的周期","reason":"理由"}
+不下单的动作(hold/cancel/close)把 entry/sl/tp1/tp2 填 0，但 upper/lower 每根都要给真实价位。
 modify 时 entry 和 sl 必须填 0，只填要延伸的 tp1 或 tp2 的新价格，未改动的目标填 0。
 """
+
+
+def timeout_context_text(timeout_context: dict | None) -> str:
+    if not timeout_context:
+        return ""
+    round_no = int(timeout_context.get("round_no") or 0)
+    if round_no <= 0:
+        return ""
+    max_bars = int(timeout_context.get("max_bars") or C.MAX_BARS)
+    close_from = int(timeout_context.get("close_from_bar") or C.TIMEOUT_CLOSE_FROM_BAR)
+    lines = [
+        f"【轮次与尾段锁盈】当前第 {round_no}/{max_bars} 轮；"
+        f"第 {close_from} 轮起进入尾段锁盈窗口，第 {max_bars} 轮仍未平仓将强制超时平仓。"
+    ]
+    if not timeout_context.get("has_position"):
+        lines.append("当前无持仓，close 不可用。")
+        return "\n".join(lines)
+    side = "多" if timeout_context.get("side") == "buy" else "空"
+    entry = float(timeout_context.get("entry") or 0.0)
+    mark = float(timeout_context.get("mark_price") or 0.0)
+    unrealized = float(timeout_context.get("unrealized_R") or 0.0)
+    realized = float(timeout_context.get("realized_R") or 0.0)
+    net_r = float(timeout_context.get("net_R") or 0.0)
+    lines.append(
+        f"当前持仓：{side}单，入场 {entry:g}，当前收盘 {mark:g}。"
+        f"当前持仓浮动 {unrealized:+.3f}R，已落袋 {realized:+.3f}R；"
+        f"若现在按收盘价平仓，预计本局净收益 {net_r:+.3f}R（已扣估算成本）。"
+    )
+    if timeout_context.get("close_allowed"):
+        lines.append(
+            "当前满足浮盈锁利条件：优先输出 {\"action\":\"close\"} 立即按当前收盘价"
+            "平仓锁定利润，不要等到最终强制超时。"
+        )
+    elif round_no < close_from:
+        lines.append(f"尚未到第 {close_from} 轮，close 不可用；继续按原规则决策。")
+    else:
+        lines.append(
+            "当前预计平仓净收益不为正（仍浮亏或不够覆盖成本），不能 close；"
+            "继续持有等待价格恢复，或在保护价触发时出场。"
+        )
+    return "\n".join(lines)
 
 
 def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
                         cards_text: str, min_tp1_pts: float = 0.0,
                         atr: float = 0.0, extra: str = "", *, include_flow: bool = True,
-                        allow_add: bool = True) -> tuple[str, str]:
+                        allow_add: bool = True,
+                        timeout_context: dict | None = None) -> tuple[str, str]:
     """每次把全部 seed 资料放进 system，让模型自己判周期。
     cycle 只用于选经验卡（卡仍按模型上一根报告的周期发）。"""
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
@@ -385,6 +428,8 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     )
     system = (DECIDE_SYSTEM.replace("H1", high).replace("M15", base)
               .replace("{MIN_TP1_ATR}", f"{C.MIN_TP1_ATR:g}")
+              .replace("{CLOSE_FROM}", f"{C.TIMEOUT_CLOSE_FROM_BAR:g}")
+              .replace("{MAX_BARS}", f"{C.MAX_BARS:g}")
               .replace("{STOP_ADD_HINT}", stop_add_hint)
               .replace("{LIMIT_ADD_HINT}", limit_add_hint)
               .replace("{ADD_RULE_TEXT}", add_rule_text)
@@ -401,6 +446,9 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     if h1:
         parts.append(f"【大周期 {high}（已收盘，定大方向；0=最新已收盘的K线）】\n" + h1)
     parts.append("【当前持仓/挂单状态】\n" + state_text)
+    timeout_text = timeout_context_text(timeout_context)
+    if timeout_text:
+        parts.append(timeout_text)
     if extra:      # 辅助数据放在最新 K 线之前，最新行情仍然在最底部（注意力最高的位置）
         parts.append("【辅助数据（订单流/期权/挂单墙/成交量分布，参考，不是规则）】\n" + extra)
     if include_flow:

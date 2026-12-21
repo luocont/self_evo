@@ -32,11 +32,15 @@ class AIDecider:
         self.market_context = {}
         self.flow_enabled = None        # 可选 callable()->bool，控制 K 线表是否附带 净量/cvd
         self.add_enabled = None         # 可选 callable()->bool，控制提示词是否允许同向加仓
+        self.timeout_context = {}       # 当前轮次/持仓盈亏/尾段平仓资格（由引擎每根更新）
         self.stream_sink = None         # 兼容旧接口：callable(piece,kind)
         self.stream_open = None         # 实盘：callable(phase)，一根K线决策开始时开一段
         self.stream_factory = None      # 实盘：callable(phase, try_idx)->sink，写入当前段
         self.stream_end = None          # 实盘：callable()，一段结束
         self._turn_try = 0              # 本段内第几次调用模型（0=首次，>0=重试）
+
+    def set_timeout_context(self, context: dict | None):
+        self.timeout_context = dict(context or {})
 
     def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
         options = {"candidate_parser": _parse_plan_json} if phase == "plan" else {}
@@ -224,6 +228,8 @@ class AIDecider:
             dec_kw["include_flow"] = inc_flow
         if "allow_add" in inspect.signature(P.build_decide_prompt).parameters:
             dec_kw["allow_add"] = allow_add
+        if "timeout_context" in inspect.signature(P.build_decide_prompt).parameters:
+            dec_kw["timeout_context"] = self.timeout_context
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text, **dec_kw)
         if self.market_context:
             user = '在决策JSON中增加 flow_effect 字符串，简述市场证据如何影响本次动作；没有影响写 none。\n' + user
@@ -257,8 +263,8 @@ class AIDecider:
         if d is None:
             return BarDecision("hold", reason="模型两次无JSON，保守不动", market_context=self.market_context)
         action = d.get("action", "hold")
-        if action not in ("hold", "place_stop", "place_limit", "cancel", "modify"):
-            action = "hold"      # close(主动平仓)已禁用：AI 不能主动平，只靠止盈/止损/超时出场
+        if action not in ("hold", "place_stop", "place_limit", "cancel", "modify", "close"):
+            action = "hold"
         rep_cycle = d.get("cycle", "") or ""
         if rep_cycle in C.CYCLES:
             self.last_cycle = rep_cycle

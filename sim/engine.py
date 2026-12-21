@@ -31,7 +31,7 @@ class ZonePlan:
 class BarDecision:
     """逐根决策。action 之一：
     hold（不动）/ place_stop（挂突破单）/ place_limit（挂限价单）/
-    cancel（撤单）/ modify（仅延伸未触发的止盈）。
+    cancel（撤单）/ modify（仅延伸未触发的止盈）/ close（尾段浮盈主动平仓）。
     下单必须给 tp1 和 tp2（tp1 可等于 tp2）；盈亏比由 rules 锁在 [1.0,1.5]。
     """
     action: str
@@ -100,7 +100,7 @@ class Episode:
     zone_plan_reason: str = ""
     steps: list = field(default_factory=list)
     result_R: float | None = None
-    outcome: str = ""     # 止盈 / 止损 / 超时平仓 / 未触发作废
+    outcome: str = ""     # 止盈 / 止损 / 尾段浮盈平仓 / 超时平仓 / 未触发作废
     review: str = ""
     gross_R: float | None = None
     cost_R: float | None = None
@@ -759,8 +759,69 @@ class EpisodeRunner:
             return
         # 逐根决策（基于到当前根为止的上下文）
         ctx = df.iloc[max(0, j - C.CONTEXT_BARS + 1):j + 1].reset_index(drop=True)
+        self.prepare_decision(float(df.iloc[j]["close"]))
         dec = self.decider.decide(ctx, st)
         self.commit_decision(df, j, dec)
+
+    def decision_context(self, price: float) -> dict:
+        """给 AI 的轮次和持仓盈亏上下文；不改变交易状态。"""
+        round_no = self.step + 1
+        ctx = {
+            "round_no": round_no,
+            "max_bars": C.MAX_BARS,
+            "close_from_bar": C.TIMEOUT_CLOSE_FROM_BAR,
+            "mark_price": float(price),
+            "has_position": self.state.position is not None,
+        }
+        pos = self.state.position
+        if pos is not None:
+            risk = self.state.risk or pos.initial_risk or abs(pos.entry - pos.sl)
+            leg_r, gross_r, net_r = _position_pnl(
+                pos, risk, float(price), self.costs
+            )
+            ctx.update(
+                side=pos.side,
+                entry=float(pos.entry),
+                half_closed=bool(pos.half_closed),
+                unrealized_R=leg_r,
+                realized_R=float(pos.realized_R),
+                gross_R=gross_r,
+                net_R=net_r,
+                close_allowed=(
+                    round_no >= C.TIMEOUT_CLOSE_FROM_BAR and net_r > 0
+                ),
+            )
+        return ctx
+
+    def prepare_decision(self, price: float):
+        """把当前轮次和浮盈信息交给支持该上下文的 decider。"""
+        setter = getattr(self.decider, "set_timeout_context", None)
+        if callable(setter):
+            setter(self.decision_context(price))
+
+    def _validate_close(self, round_no: int, price: float) -> tuple[bool, str]:
+        pos = self.state.position
+        if pos is None:
+            return False, "未持仓，不能主动平仓。"
+        if round_no < C.TIMEOUT_CLOSE_FROM_BAR:
+            return False, (
+                f"当前第 {round_no} 轮，尚未到第 {C.TIMEOUT_CLOSE_FROM_BAR} 轮尾段锁盈窗口，"
+                "不能主动平仓。"
+            )
+        risk = self.state.risk or pos.initial_risk or abs(pos.entry - pos.sl)
+        leg_r, gross_r, net_r = _position_pnl(pos, risk, price, self.costs)
+        if not math.isfinite(net_r) or net_r <= 0:
+            side_txt = "多" if pos.side == "buy" else "空"
+            return False, (
+                f"第 {round_no} 轮按收盘价 {price:g} 平仓，当前{side_txt}单浮动 "
+                f"{leg_r:+.3f}R，预计本局净收益 {net_r:+.3f}R（已扣估算成本），"
+                "不满足浮盈锁利条件，不能主动平仓。"
+            )
+        side_txt = "多" if pos.side == "buy" else "空"
+        return True, (
+            f"第 {round_no} 轮尾段浮盈锁利：{side_txt}单按当前收盘价 {price:g} 平仓，"
+            f"当前浮动 {leg_r:+.3f}R，预计本局净收益 {net_r:+.3f}R（已扣估算成本）。"
+        )
 
     def commit_decision(self, df, j, dec, *, manual=False):
         """手动和自动共用同一个动作入口。手动决策不重复撮合、计时或推进跳过期。"""
@@ -774,7 +835,23 @@ class EpisodeRunner:
             return False
         st = self.state
         before = deepcopy(st)
-        _apply_decision(dec, st, allow_same_side_add=self.allow_same_side_add)
+        round_no = self.step + 1
+        close_px = None
+        close_outcome = ""
+        if dec.action == "close":
+            price = float(bar["close"])
+            close_ok, close_note = self._validate_close(round_no, price)
+            dec.side = st.position.side if st.position is not None else ""
+            dec.entry = dec.sl = dec.tp1 = dec.tp2 = 0.0
+            dec.reason = close_note + (
+                ("；" + dec.reason) if dec.reason else ""
+            )
+            if close_ok:
+                st.pending = None
+                close_px = price
+                close_outcome = "尾段浮盈平仓"
+        else:
+            _apply_decision(dec, st, allow_same_side_add=self.allow_same_side_add)
         # 每根用 AI 重判的支撑/阻力更新区间带（只更新显示参考，不动已有挂单/持仓）。
         self._update_zone(dec, bar)
         trace = getattr(self.decider, "last_trace", None)
@@ -785,15 +862,24 @@ class EpisodeRunner:
             and st.pending.side != before.position.side
             and before != st
         )
-        self.ep.steps.append(_snap(j, bar, st, dec,
-                                   extra={"zone": {"upper": self.plan.upper, "lower": self.plan.lower,
-                                                   "upper_band": list(self.upper_band),
-                                                   "lower_band": list(self.lower_band)},
-                                          "trace": trace, "manual": manual, "applied": before != st,
-                                          "reverse_exit": reverse_exit}))
-        if before != st:
+        applied = before != st or close_px is not None
+        extra = {
+            "zone": {"upper": self.plan.upper, "lower": self.plan.lower,
+                     "upper_band": list(self.upper_band),
+                     "lower_band": list(self.lower_band)},
+            "trace": trace, "manual": manual, "applied": applied,
+            "reverse_exit": reverse_exit,
+        }
+        if dec.action == "close":
+            extra["round_no"] = round_no
+            if close_px is not None:
+                extra.update(exit=close_px, outcome=close_outcome)
+        self.ep.steps.append(_snap(j, bar, st, dec, extra=extra))
+        if applied:
             self.engaged = True
             self._reviews.append((len(self._bars), self.ep.steps[-1], before, deepcopy(st)))
+        if close_px is not None:
+            self._finish(close_outcome, exit_px=close_px)
         return True
 
     def _update_zone(self, dec: "BarDecision", bar):
@@ -938,7 +1024,7 @@ def _apply_decision(dec: BarDecision, state: EpisodeState, *, allow_same_side_ad
                 setattr(dec, field, price)
                 notes.append(f'{label} {old} → {price}')
         dec.reason = ('；'.join(notes) or '未提供更远的止盈目标') + '。' + dec.reason
-    # close / hold: close 的即时平仓先不支持（用 auto_exit 出场），hold 不动
+    # close 由 EpisodeRunner 在尾段校验并结算；hold 不动
 
 
 def _final_R(pos: Position, exit_px: float, risk: float, outcome: str) -> float:
@@ -958,6 +1044,21 @@ def _final_R(pos: Position, exit_px: float, risk: float, outcome: str) -> float:
         return leg_R(exit_px)
     # 已平半仓：前半仓已记 realized_R；剩半仓按 exit_px
     return pos.realized_R + 0.5 * leg_R(exit_px)
+
+
+def _position_pnl(pos: Position, risk: float, price: float,
+                  costs: ExecutionCosts) -> tuple[float, float, float]:
+    """按当前价估算持仓：返回 (剩余仓浮动R, 本局总毛R, 平仓后总净R)。"""
+    if risk <= 0:
+        return 0.0, float(pos.realized_R), float(pos.realized_R)
+    direction = 1 if pos.side == "buy" else -1
+    leg_r = direction * (float(price) - pos.entry) / risk
+    if pos.half_closed:
+        gross_r = pos.realized_R + 0.5 * leg_r
+    else:
+        gross_r = leg_r
+    net_r = gross_r - costs.cost_R(pos, float(price), risk)
+    return leg_r, gross_r, net_r
 
 
 def _snap(j, bar, state, dec: BarDecision, extra=None):

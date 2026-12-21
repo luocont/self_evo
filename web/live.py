@@ -1023,6 +1023,7 @@ class LiveEngine:
         previous_position = (dataclasses.replace(self.runner.state.position)
                              if self.runner.state.position is not None else None)
         try:
+            self.runner.prepare_decision(float(df['close'].iloc[j]))
             dec = self.ai.decide(ctx, self.runner.state, phase='manual')
             with self.lock:
                 switching = self.switch_req and any(self.switch_req[k] != getattr(self, k)

@@ -73,6 +73,7 @@ TEST_START = TRAIN_END
 # 一局参数
 WARMUP_BARS = 200               # AI 开局先看多少根（给出上下价和周期）
 MAX_BARS = 80                   # 碰到区间后，一局最多走多少根
+TIMEOUT_CLOSE_FROM_BAR = 70     # 从第70轮起，AI 可在浮盈时主动平仓锁利；MAX_BARS 仍是最终上限
 ATR_PERIOD = 14
 ATR_MULT = 0.75                 # 区间宽度 = 上/下价 ± ATR_MULT * ATR（默认各 0.75 ATR，总带宽 1.5 ATR）
 MIN_TP1_ATR = 3.0               # TP1 距入场至少这么多个 ATR；不够则打回让 AI 重选（用户定：3 个 ATR）

@@ -252,7 +252,8 @@
         ev.push({ t: st.t, type: "cancel", text: "撤单" });
       else if (st.action === "filled") ev.push({ t: st.t, type: "fill", text: "成交" });
       else if (st.action === "tp1_partial") ev.push({ t: st.t, type: "tp1", text: "TP1半仓" });
-      else if (st.action === "auto_exit") ev.push({ t: st.t, type: "exit", text: st.outcome || "出场" });
+      else if (st.action === "auto_exit" || (st.action === "close" && st.applied !== false))
+        ev.push({ t: st.t, type: "exit", text: st.outcome || "平仓" });
     }
     chartEvents = ev;
     const markers = ev.filter(e => barTimes.has(e.t)).map(e => ({
@@ -804,6 +805,7 @@
     if (a === "place_stop" || a === "place_limit") cls = st.side === "buy" ? "b-buy" : "b-sell";
     else if (a === "filled") cls = "b-fill"; else if (a === "tp1_partial") cls = "b-tp1"; else if (a === "auto_exit") cls = "b-exit";
     else if (a === "cancel") cls = "b-cancel";
+    else if (a === "close") cls = "b-exit";
     else if (a === "modify") cls = "b-order";
     const side = (a === "place_stop" || a === "place_limit") ? (st.side === "buy" ? " · 多" : " · 空") : "";
     const status = st.applied === false && a !== 'hold' ? ' · 未执行' : '';
@@ -838,6 +840,9 @@
         <div><span>剩余 TP2</span><b class="c-tp">${fx(d.tp2)}</b></div></div>`;
       else if (d.reverse_exit && d.entry) h += `<div class="kv"><div><span>平仓触发价</span><b class="c-sl">${fx(d.entry)}</b></div>
         <div><span>方式</span><b>${d.action === "place_stop" ? "突破触发·仅平仓" : "限价触发·仅平仓"}</b></div></div>`;
+      else if (d.action === "close" && d.applied !== false && d.exit)
+        h += `<div class="kv"><div><span>平仓价</span><b class="c-tp">${fx(d.exit)}</b></div>
+        <div><span>结果</span><b>${esc(d.outcome || "浮盈平仓")}</b></div></div>`;
       else if (d.entry) h += `<div class="kv"><div><span>入场</span><b class="c-entry">${fx(d.entry)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(d.sl)}</b></div>
         <div><span>TP1</span><b class="c-tp">${fx(d.tp1)}</b></div>
@@ -1088,6 +1093,7 @@
       if (st.action === "filled") line += `@ ${fx(st.filled_at)}`;
       else if (st.action === "tp1_partial") line += `@ ${fx(st.exit)}${st.realized_R ? ` <span class="mono small c-tp">+${Number(st.realized_R).toFixed(2)}R</span>` : ""}`;
       else if (st.action === "auto_exit") line += `${esc(st.outcome || "")} @ ${fx(st.exit)}`;
+      else if (st.action === "close" && st.applied !== false) line += `${esc(st.outcome || "")} @ ${fx(st.exit)}`;
       else if (st.reverse_exit && st.entry) line += `<span class="mono small">@ ${fx(st.entry)} · 仅平仓</span>`;
       else if (st.entry) line += `<span class="mono small">${fx(st.entry)} / SL ${fx(st.sl)}</span>`;
       else line += `<span class="muted small">${esc((st.reason || "").slice(0, 26))}</span>`;
@@ -1121,7 +1127,8 @@
     let t = `${d.settled_at ? hm(d.settled_at) : (d.t ? hm(d.t + s.tf_sec) : "")} · ${ACT[d.action] || d.action}`;
     if (d.side) t += d.side === "buy" ? " 多" : " 空";
     if (d.entry) t += ` @${fx(d.entry)}`;
-    else if (d.action === "tp1_partial" && d.exit) t += ` @${fx(d.exit)}`;
+    else if ((d.action === "tp1_partial" || (d.action === "close" && d.applied !== false)) && d.exit)
+      t += ` @${fx(d.exit)}`;
     if (d.reason) t += ` · ${d.reason}`;
     $("summaryText").textContent = t;
   }
