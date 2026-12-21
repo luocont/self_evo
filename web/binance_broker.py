@@ -532,6 +532,13 @@ class BinanceClient:
                           kind: str, clid: str,
                           position_side: str | None = None) -> dict:
         symbol = symbol.strip().upper()
+        normalized_kind = str(kind or "").lower()
+        if normalized_kind == "stop":
+            return self._place_conditional(
+                "STOP_MARKET", symbol, side, price, clid,
+                close_position=False, quantity=quantity,
+                reduce_only=False, position_side=position_side,
+            )
         params = {
             "symbol": symbol,
             "side": side.upper(),
@@ -540,18 +547,11 @@ class BinanceClient:
         }
         if position_side and position_side.upper() != "BOTH":
             params["positionSide"] = position_side.upper()
-        normalized_kind = str(kind or "").lower()
         if normalized_kind == "limit":
             params.update({
                 "type": "LIMIT",
                 "timeInForce": "GTC",
                 "price": price,
-            })
-        elif normalized_kind == "stop":
-            params.update({
-                "type": "STOP_MARKET",
-                "stopPrice": price,
-                "workingType": "CONTRACT_PRICE",
             })
         else:
             raise BinanceBridgeError(f"不支持的入场挂单类型：{kind}")
@@ -671,9 +671,16 @@ class BinanceClient:
             payload = self.private_get("/fapi/v1/order", params)
         except BinanceApiError as exc:
             if exc.code in {"-2011", "-2013"} or "does not exist" in exc.message.lower():
-                return None
-            raise
-        return payload if isinstance(payload, dict) else None
+                payload = None
+            else:
+                raise
+        if isinstance(payload, dict) and payload:
+            return payload
+        try:
+            algo = self.get_algo_order(symbol, algo_id=order_id, clid=clid)
+        except BinanceApiError:
+            return None
+        return algo
 
     def get_algo_order(self, symbol: str, *, algo_id: str = "", clid: str = "") -> dict | None:
         params = {}
@@ -1785,7 +1792,7 @@ class BinanceExecutionBridge:
             symbol, side, size, price_text, kind, clid,
             position_side=position_side,
         )
-        order_id = str(order.get("orderId") or "")
+        order_id = str(_order_ref(order) or "")
         event["orderId"] = order_id
         event["order_side"] = side
         event["order_size"] = size

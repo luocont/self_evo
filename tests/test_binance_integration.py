@@ -69,6 +69,8 @@ def test_binance_entry_limit_and_stop_order_params():
 
     def handler(request):
         seen.append(request)
+        if request.url.path.endswith("/algoOrder"):
+            return httpx.Response(200, json={"algoId": 12346, "algoStatus": "NEW"})
         return httpx.Response(200, json={"orderId": 12346, "status": "NEW"})
 
     config = {
@@ -87,9 +89,13 @@ def test_binance_entry_limit_and_stop_order_params():
 
     client.place_entry_order("SOLUSDT", "sell", "0.83", "60.00", "stop", "bntEstop")
     stop_params = _query(seen[-1])
+    assert seen[-1].url.path == "/fapi/v1/algoOrder"
+    assert stop_params["algoType"] == "CONDITIONAL"
     assert stop_params["type"] == "STOP_MARKET"
-    assert stop_params["stopPrice"] == "60.00"
+    assert stop_params["triggerPrice"] == "60.00"
     assert stop_params["workingType"] == "CONTRACT_PRICE"
+    assert stop_params["clientAlgoId"] == "bntEstop"
+    assert stop_params["quantity"] == "0.83"
     assert "price" not in stop_params
 
 
