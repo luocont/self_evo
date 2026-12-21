@@ -44,6 +44,17 @@ _ORDER_TERMINAL = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATC
 MAX_MARGIN_RISK_PCT = 0.10
 
 
+def _is_entry_clid(clid: object) -> bool:
+    """识别开仓/加仓挂单的客户端 ID，兼容旧的 bnt+hash 格式。"""
+    text = str(clid or "")
+    if text.startswith("bntE"):
+        return True
+    if not text.startswith("bnt") or text.startswith(("bnts", "bnt1", "bnt2")):
+        return False
+    suffix = text[3:]
+    return len(suffix) == 28 and all(ch in "0123456789abcdef" for ch in suffix)
+
+
 class BinanceApiError(RuntimeError):
     def __init__(self, code: object, message: str, *, http_status: int = 0):
         super().__init__(f"Binance {code}: {message}")
@@ -737,8 +748,12 @@ class BinanceClient:
         canceled = []
         for row in self.bridge_orders(symbol):
             clid = str(row.get("clientOrderId") or "")
-            if prefixes is not None and not clid.startswith(prefixes):
-                continue
+            if prefixes is not None:
+                matched = clid.startswith(prefixes)
+                if "bntE" in prefixes and _is_entry_clid(clid):
+                    matched = True
+                if not matched:
+                    continue
             order_id = str(row.get("orderId") or "")
             if not order_id:
                 continue
@@ -1203,7 +1218,9 @@ class BinanceExecutionBridge:
                 "tp2": float(tp2) if tp2 else None,
                 "half_closed": bool(half_closed),
                 "units": int(units) if units else None,
-                "clOrdId": self._clord_id(key),
+                "clOrdId": self._clord_id(
+                    key, prefix="bntE" if action == "entry" else "bnt"
+                ),
                 "status": "queued",
                 "attempts": 0,
                 "attempted": False,
@@ -1214,8 +1231,8 @@ class BinanceExecutionBridge:
         return True
 
     @staticmethod
-    def _clord_id(key: str) -> str:
-        return "bnt" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:28]
+    def _clord_id(key: str, prefix: str = "bnt") -> str:
+        return prefix + hashlib.sha256(key.encode("utf-8")).hexdigest()[:28]
 
     def _worker_loop(self) -> None:
         next_refresh = 0.0
@@ -1259,7 +1276,7 @@ class BinanceExecutionBridge:
             bridge_orders = self._client.bridge_orders(symbol)
             entry_orders = [
                 row for row in bridge_orders
-                if str(row.get("clientOrderId") or "").startswith("bntE")
+                if _is_entry_clid(row.get("clientOrderId"))
             ]
             if position is None:
                 protection_state = "entry_pending" if entry_orders else "flat"
@@ -2282,7 +2299,7 @@ class BinanceExecutionBridge:
         expected = (expected_side or "").upper()
         for row in self._bridge_orders(symbol):
             row_clid = str(row.get("clientOrderId") or "")
-            if not row_clid.startswith("bntE"):
+            if not _is_entry_clid(row_clid):
                 continue
             row_side = str(row.get("side") or "").upper()
             if expected and row_side and row_side != expected:
