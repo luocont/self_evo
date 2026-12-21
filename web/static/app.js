@@ -1103,6 +1103,9 @@
     const err = x.last_error ? `<div class="reason" style="color:#fb7185">${esc(x.last_error)}</div>` : "";
     const title = live ? "BINANCE 实盘 · 合约执行" : "BINANCE TESTNET · 模拟盘执行";
     const venue = live ? "币安合约实盘" : "币安合约测试网";
+    const stopCap = x.max_stop_pct
+      ? `；止损距入场硬上限 ${(Number(x.max_stop_pct) * 100).toFixed(2)}%（约 ${(Number(x.order_notional_usdt || 0) * Number(x.max_stop_pct || 0)).toFixed(2)} USDT）`
+      : "";
     host.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">${title}</span>${badge}</div>
       <div class="kv"><div><span>信号 K 线</span><b>${esc(x.signal_source === "binance_spot" ? "币安现货" : "币安合约")}</b></div>
       <div><span>币安合约</span><b>${esc(x.symbol || "—")}</b></div>
@@ -1113,7 +1116,7 @@
       <div><span>保护单</span><b>${esc(prot)}</b></div>
       <div><span>强平价</span><b>${esc(liq)}</b></div>
       <div><span>最近同步</span><b class="small">${esc(last)}</b></div></div>
-      <div class="muted small">K线和交易信号来自币安公开行情；每次策略信号按单笔 ${esc(x.margin_usdt)} USDT 保证金（${esc(x.leverage)}x 后名义约 ${esc(x.order_notional_usdt)} USDT）在${venue}挂入场单等待成交，成交后挂止损/止盈保护单；不设总金额上限，仅受账户可用余额约束。5x 下会校验强平价必须晚于策略止损。</div>${err}</div>`;
+      <div class="muted small">K线和交易信号来自币安公开行情；每次策略信号按单笔 ${esc(x.margin_usdt)} USDT 保证金（${esc(x.leverage)}x 后名义约 ${esc(x.order_notional_usdt)} USDT）在${venue}挂入场单等待成交，成交后挂止损/止盈保护单；不设总金额上限，仅受账户可用余额约束。${esc(x.leverage)}x 下会校验强平价必须晚于策略止损${stopCap}。</div>${err}</div>`;
   }
 
   /* ---------------- AI 实时分析（SSE 流式 + 打字机） ---------------- */

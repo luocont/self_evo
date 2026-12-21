@@ -78,6 +78,9 @@ ATR_PERIOD = 14
 ATR_MULT = 0.75                 # 区间宽度 = 上/下价 ± ATR_MULT * ATR（默认各 0.75 ATR，总带宽 1.5 ATR）
 MIN_TP1_ATR = 3.0               # TP1 距入场至少这么多个 ATR；不够则打回让 AI 重选（用户定：3 个 ATR）
 MAX_TP1_RETRY = 2               # TP1 不够时最多重试几次；仍不够则保持 AI 的决策
+# 实盘统一止损上限（相对入场价的比例）。回测默认不启用；币安实盘启动时
+# 按执行配置设置，例如 20x 时单笔保证金最大亏损 10% => 最大价格止损 0.5%。
+MAX_STOP_PCT = None
 ZONE_LEAVE_ATR = 1.0            # 价格离区间超过这么多 ATR 且无单无仓 -> 结束
 CONTEXT_BARS = 100              # 每次决策给 AI 看的 M15 K 线根数（也是经验卡里存的根数）
 H1_CONTEXT_BARS = 80            # 每次决策给 AI 看多少根"已收盘"的 H1（大周期，防未来函数）

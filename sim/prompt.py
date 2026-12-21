@@ -333,6 +333,7 @@ TP1 平半仓后只能延伸 TP2。没有更远且合理的结构目标就 hold�
 1. 必须给 entry、sl、tp1、tp2 四个价。tp1 可以等于 tp2。
 2. 买单：tp1>entry 且 sl<entry；卖单：tp1<entry 且 sl>entry。
 3. tp1 的盈亏比会被程序锁在 1.0 到 1.5 之间，你不用自己卡。
+{STOP_CAP_RULE}
 4. TP1 距入场至少要 {MIN_TP1_ATR} 个 ATR（别太近）；不够程序会打回让你重挑更远的 TP1。
 
 止损止盈怎么放（按 K 线结构，不要剥头皮）：
@@ -426,6 +427,18 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
         "当前“持仓期间同向加仓”已关闭：持仓期间不要发出同方向 place_stop/place_limit，"
         "程序会直接忽略；需要离场防守时可发反向平仓触发单，或在原止损止盈下继续 hold/cancel/modify。"
     )
+    stop_cap = C.MAX_STOP_PCT
+    if stop_cap and stop_cap > 0:
+        cap_txt = f"{stop_cap * 100:.2f}%"
+        stop_cap_rule = (
+            f"   高杠杆硬上限：止损距入场价绝对不得超过 {cap_txt}（按当前实盘杠杆风控，"
+            f"单笔保证金最大亏损约 10%）。如果结构止损需要超过 {cap_txt}，宁可 hold 不下单；"
+            f"程序会把超过 {cap_txt} 的止损直接收紧到上限，不要依赖它替你放宽风险。\n"
+            f"   若为满足 1.5 盈亏比需要把止损放宽到 {cap_txt} 之外，程序会保留更高盈亏比，"
+            f"不会突破该止损上限。"
+        )
+    else:
+        stop_cap_rule = "   止损距离没有统一硬上限；但仍应按结构位和波动设置，不要剥头皮。"
     system = (DECIDE_SYSTEM.replace("H1", high).replace("M15", base)
               .replace("{MIN_TP1_ATR}", f"{C.MIN_TP1_ATR:g}")
               .replace("{CLOSE_FROM}", f"{C.TIMEOUT_CLOSE_FROM_BAR:g}")
@@ -433,6 +446,7 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
               .replace("{STOP_ADD_HINT}", stop_add_hint)
               .replace("{LIMIT_ADD_HINT}", limit_add_hint)
               .replace("{ADD_RULE_TEXT}", add_rule_text)
+              .replace("{STOP_CAP_RULE}", stop_cap_rule)
               + "\n\n【全部参考资料（五个周期都在，自己判断当前是哪个）】\n" + all_seed())
     parts = []
     if min_tp1_pts > 0:

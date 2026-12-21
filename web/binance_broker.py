@@ -40,6 +40,8 @@ DEFAULT_STATE_FILE = Path(os.environ.get(
 _TERMINAL = {"done", "failed", "skipped"}
 _REPLAYABLE = {"queued", "submitting", "retry", "submitted", "pending_fill"}
 _ORDER_TERMINAL = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
+# 单笔交易最大保证金亏损比例；未显式配置 max_stop_pct 时，按杠杆反推价格止损上限。
+MAX_MARGIN_RISK_PCT = 0.10
 
 
 class BinanceApiError(RuntimeError):
@@ -151,6 +153,18 @@ def load_config(path: Path | None = None) -> dict:
     except (TypeError, ValueError):
         leverage = 5
     leverage = min(max(leverage, 1), 125)
+    default_max_stop = min(MAX_MARGIN_RISK_PCT / leverage, 0.5)
+    raw_max_stop = raw.get("max_stop_pct")
+    if raw_max_stop in (None, ""):
+        max_stop_pct = default_max_stop
+    else:
+        try:
+            max_stop_pct = float(raw_max_stop)
+        except (TypeError, ValueError):
+            max_stop_pct = default_max_stop
+        if not math.isfinite(max_stop_pct) or max_stop_pct <= 0:
+            max_stop_pct = default_max_stop
+        max_stop_pct = min(max(max_stop_pct, 0.0005), 0.5)
     requested_mode = str(raw.get("mode") or "").strip().lower()
     requested_mode = MODE_ALIASES.get(requested_mode, requested_mode)
     default_base = LIVE_BASE if requested_mode == "live" else DEFAULT_BASE
@@ -170,6 +184,7 @@ def load_config(path: Path | None = None) -> dict:
         "testnet": testnet,
         "margin_usdt": margin,
         "leverage": leverage,
+        "max_stop_pct": max_stop_pct,
         "symbol": symbol,
         "base": base,
         "base_error": base_error,
@@ -878,6 +893,12 @@ class BinanceExecutionBridge:
                 float(self.config.get("margin_usdt", 0))
                 * float(self.config.get("leverage", 1))
             ),
+            "max_stop_pct": self.config.get("max_stop_pct"),
+            "max_stop_loss_usdt": (
+                float(self.config.get("margin_usdt", 0))
+                * float(self.config.get("leverage", 1))
+                * float(self.config.get("max_stop_pct") or 0)
+            ),
             "total_limit_usdt": None,
             "last_order_id": "",
             "last_order_action": "",
@@ -1465,6 +1486,26 @@ class BinanceExecutionBridge:
             raise BinanceBridgeError("币安合约保护单缺少完整的止损/止盈价格")
         return out
 
+    def _verify_stop_risk(self, entry: float, sl: float, *,
+                          context: str = "开仓") -> None:
+        limit = float(self.config.get("max_stop_pct") or 0)
+        if limit <= 0:
+            return
+        try:
+            entry = float(entry)
+            sl = float(sl)
+        except (TypeError, ValueError):
+            raise BinanceBridgeError("止损风控检查缺少有效入场价或止损价") from None
+        if not (math.isfinite(entry) and math.isfinite(sl) and entry > 0 and sl > 0):
+            raise BinanceBridgeError("止损风控检查缺少有效入场价或止损价")
+        distance = abs(entry - sl) / entry
+        if distance > limit + 1e-12:
+            raise BinanceBridgeError(
+                f"{context}止损距入场 {distance * 100:.2f}% 超过 "
+                f"{int(self.config.get('leverage', 1))}x 风控上限 "
+                f"{limit * 100:.2f}%，拒绝下单"
+            )
+
     def _next_protection_batch(self, event: dict) -> str:
         batch = str(event.get("protection_batch") or "")
         if batch:
@@ -1965,6 +2006,10 @@ class BinanceExecutionBridge:
             is_add = True
         else:
             requested_units = 1
+        self._verify_stop_risk(
+            entry, spec["sl"],
+            context="同向加仓挂单" if is_add else "入场挂单",
+        )
         self._client.set_cross_margin(symbol)
         target_leverage = int(self.config["leverage"])
         self._client.ensure_leverage(symbol, target_leverage)
@@ -2176,6 +2221,7 @@ class BinanceExecutionBridge:
         self._client.set_cross_margin(symbol)
         self._client.ensure_leverage(symbol, target_leverage)
         price = self._client.price(symbol)
+        self._verify_stop_risk(price, spec["sl"], context="开仓")
         quantity, target_notional = self._target_quantity(symbol, price)
         info = self._instrument(symbol)
         size = _fmt_qty(quantity, info["step_size"])
@@ -2326,6 +2372,7 @@ class BinanceExecutionBridge:
                 }
             before_qty = latest_qty
         price = self._client.price(symbol)
+        self._verify_stop_risk(price, spec["sl"], context="同向加仓")
         quantity, target_notional = self._target_quantity(symbol, price)
         info = self._instrument(symbol)
         size = _fmt_qty(quantity, info["step_size"])

@@ -22,6 +22,9 @@ from web.card_browser import browse_cards, card_ranges
 from web.live import LiveEngine, saved_market
 from web import binance_broker as BNB
 
+if BNB.BRIDGE.config.get("live"):
+    C.MAX_STOP_PCT = BNB.BRIDGE.config.get("max_stop_pct")
+
 STATIC = Path(__file__).resolve().parent / "static"
 BINANCE_GUIDE = STATIC / "binance-guide"
 CLOUD_GUIDE = STATIC / "cloud-guide"
