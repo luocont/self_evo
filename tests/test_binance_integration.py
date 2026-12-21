@@ -633,6 +633,100 @@ def test_binance_open_places_aligned_bracket_orders(tmp_path):
     assert half_tp["reduce_only"] is True
 
 
+def test_binance_open_waits_for_pending_entry_then_protects_position(tmp_path):
+    client = FakeBinanceClient()
+    bridge = _bridge(tmp_path, client)
+    entry_event = {
+        "key": "live_0001:entry:limit:SOLUSDT",
+        "action": "entry",
+        "episode_id": "live_0001",
+        "symbol": "SOLUSDT",
+        "side": "buy",
+        "kind": "limit",
+        "entry": 60.0,
+        "sl": 60.72,
+        "tp1": 62.30,
+        "tp2": 63.00,
+        "clOrdId": "bntEtest123",
+        "status": "queued",
+        "attempts": 0,
+        "attempted": False,
+        "created_at": 1.0,
+    }
+    bridge._sync_entry(entry_event)
+
+    waiting = bridge._sync_open(_open_event())
+    assert waiting["status"] == "pending_fill"
+    assert "bntEtest123" in client.orders
+    assert not any(call[0] == "market" for call in client.calls)
+
+    client.orders.pop("bntEtest123")
+    client.position_state = _open_position()
+    protected = bridge._sync_open(_open_event())
+    assert protected["status"] == "already_open"
+    stop_calls = [call[1] for call in client.calls if call[0] == "stop"]
+    assert len(stop_calls) == 1
+    assert stop_calls[0]["stop_price"] == "60.72"
+    tp_calls = [call[1] for call in client.calls if call[0] == "take_profit"]
+    assert {call["stop_price"] for call in tp_calls} == {"62.30", "63.00"}
+
+
+def test_binance_pending_fill_event_is_requeued_for_retry(tmp_path):
+    client = FakeBinanceClient()
+    bridge = _bridge(tmp_path, client)
+    entry_event = {
+        "key": "live_0001:entry:limit:SOLUSDT",
+        "action": "entry",
+        "episode_id": "live_0001",
+        "symbol": "SOLUSDT",
+        "side": "buy",
+        "kind": "limit",
+        "entry": 60.0,
+        "sl": 60.72,
+        "tp1": 62.30,
+        "tp2": 63.00,
+        "clOrdId": "bntEtest123",
+        "status": "queued",
+        "attempts": 0,
+        "attempted": False,
+        "created_at": 1.0,
+    }
+    bridge._sync_entry(entry_event)
+    event = _open_event()
+    bridge._process_event(event)
+    stored = bridge._state["events"][event["key"]]
+    assert stored["status"] == "pending_fill"
+    assert stored["next_retry_at"] > 0
+
+    stored["next_retry_at"] = 0
+    bridge._requeue_pending_fills()
+    queued = bridge._queue.get_nowait()
+    assert queued["status"] == "queued"
+    assert queued["key"] == event["key"]
+
+
+def test_binance_recovers_missing_protection_from_episode_state(tmp_path):
+    client = FakeBinanceClient(initial_position=_open_position())
+    bridge = _bridge(tmp_path, client)
+    bridge._started = True
+    bridge._state["episodes"]["live_0001"] = {
+        "side": "buy", "sl": 60.72, "tp1": 62.30, "tp2": 63.00,
+        "half_closed": False, "updated_at": 10.0,
+    }
+
+    queued = bridge._maybe_recover_missing_protection("SOLUSDT", client.position_state)
+
+    assert queued is True
+    event = bridge._queue.get_nowait()
+    assert event["action"] == "protect"
+    assert event["episode_id"] == "live_0001"
+    assert event["side"] == "buy"
+    assert event["sl"] == 60.72
+    assert bridge._maybe_recover_missing_protection(
+        "SOLUSDT", client.position_state
+    ) is False
+
+
 def test_binance_entry_order_waits_for_fill_and_can_be_canceled(tmp_path):
     client = FakeBinanceClient()
     bridge = _bridge(tmp_path, client)

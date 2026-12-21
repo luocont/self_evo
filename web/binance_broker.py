@@ -33,7 +33,7 @@ DEFAULT_STATE_FILE = Path(os.environ.get(
     str(Path.home() / ".config" / "self-evolving-trader" / "binance_bridge_state.json"),
 ))
 _TERMINAL = {"done", "failed", "skipped"}
-_REPLAYABLE = {"queued", "submitting", "retry", "submitted"}
+_REPLAYABLE = {"queued", "submitting", "retry", "submitted", "pending_fill"}
 _ORDER_TERMINAL = {"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}
 
 
@@ -752,6 +752,7 @@ class BinanceExecutionBridge:
         self._market = self.config.get("symbol") or "SOLUSDT"
         self._instruments: dict[str, dict] = {}
         self._last_refresh_log = 0.0
+        self._last_protect_recovery: tuple[float, str] = (0.0, "")
         self._state = self._load_state()
         self._status = {
             "enabled": self.enabled,
@@ -859,6 +860,10 @@ class BinanceExecutionBridge:
                     dict(event) for event in self._state["events"].values()
                     if event.get("status") in _REPLAYABLE
                 ]
+            for event in pending:
+                if event.get("status") == "pending_fill":
+                    event["status"] = "queued"
+                    event["next_retry_at"] = 0
             pending.sort(key=lambda item: item.get("created_at") or 0)
             for event in pending:
                 self._queue.put(event)
@@ -1093,12 +1098,30 @@ class BinanceExecutionBridge:
             if now >= next_refresh:
                 self._refresh_status()
                 next_refresh = time.monotonic() + 3.0
+            self._requeue_pending_fills()
             wait = max(0.05, min(1.0, next_refresh - time.monotonic()))
             try:
                 event = self._queue.get(timeout=wait)
             except queue.Empty:
                 continue
             self._process_event(event)
+
+    def _requeue_pending_fills(self) -> None:
+        now = time.time()
+        ready = []
+        with self._lock:
+            for key, item in list(self._state.get("events", {}).items()):
+                if not isinstance(item, dict) or item.get("status") != "pending_fill":
+                    continue
+                if float(item.get("next_retry_at") or 0) > now:
+                    continue
+                event = dict(item)
+                event["status"] = "queued"
+                event["next_retry_at"] = 0
+                ready.append(event)
+        for event in ready:
+            self._persist_event(event)
+            self._queue.put(event)
 
     def _refresh_status(self) -> None:
         if self._client is None:
@@ -1129,6 +1152,9 @@ class BinanceExecutionBridge:
                 else:
                     protection_state = "missing"
                 protection_ok = protection_state == "active"
+            if (position is not None and protection_state == "missing"
+                    and not entry_orders):
+                self._maybe_recover_missing_protection(symbol, position)
             now = time.time()
             with self._lock:
                 self._status.update({
@@ -1173,6 +1199,49 @@ class BinanceExecutionBridge:
                 _LOG.warning("币安模拟盘状态刷新失败：%s", text)
                 self._last_refresh_log = time.monotonic()
 
+    def _maybe_recover_missing_protection(self, symbol: str, position: dict) -> bool:
+        side = str(position.get("side") or "")
+        if side not in {"buy", "sell"}:
+            return False
+        candidates = []
+        with self._lock:
+            for episode_id, episode in self._state.get("episodes", {}).items():
+                if not isinstance(episode, dict) or episode.get("flat"):
+                    continue
+                if str(episode.get("side") or "") != side:
+                    continue
+                try:
+                    spec = self._event_spec({"episode_id": episode_id})
+                except BinanceBridgeError:
+                    continue
+                candidates.append((
+                    float(episode.get("updated_at") or 0),
+                    episode_id, episode, spec,
+                ))
+        if not candidates:
+            return False
+        _, episode_id, episode, spec = max(candidates, key=lambda item: item[0])
+        now = time.monotonic()
+        if (self._last_protect_recovery[1] == episode_id
+                and now - self._last_protect_recovery[0] < 15):
+            return False
+        with self._lock:
+            for event in self._state.get("events", {}).values():
+                if (isinstance(event, dict)
+                        and event.get("episode_id") == episode_id
+                        and event.get("action") == "protect"
+                        and event.get("status") not in _TERMINAL):
+                    return False
+        self._last_protect_recovery = (now, episode_id)
+        self.enqueue(
+            "protect", episode_id, side=side, symbol=symbol,
+            price=position.get("avg_px"), sl=spec["sl"],
+            tp1=spec["tp1"], tp2=spec["tp2"],
+            half_closed=bool(episode.get("half_closed")),
+        )
+        _LOG.warning("币安模拟盘检测到持仓缺少保护单，已排队补挂 %s", episode_id)
+        return True
+
     def _process_event(self, event: dict) -> None:
         for attempt in range(1, 4):
             event["attempts"] = int(event.get("attempts") or 0) + 1
@@ -1202,6 +1271,22 @@ class BinanceExecutionBridge:
                 _LOG.warning(
                     "币安模拟盘同步失败 %s %s：%s",
                     event.get("episode_id"), event.get("action"), text,
+                )
+                return
+            if isinstance(result, dict) and result.get("status") == "pending_fill":
+                event["status"] = "pending_fill"
+                event["result"] = result
+                event["next_retry_at"] = time.time() + 3.0
+                event["finished_at"] = 0
+                event["last_error"] = ""
+                self._persist_event(event)
+                with self._lock:
+                    self._status["order_error"] = ""
+                    self._status["last_order_action"] = event.get("action") or ""
+                    self._status["last_sync_ts"] = time.time()
+                _LOG.info(
+                    "币安模拟盘等待入场挂单成交 %s %s",
+                    event.get("episode_id"), event.get("action"),
                 )
                 return
             event["status"] = "done"
@@ -1967,6 +2052,20 @@ class BinanceExecutionBridge:
                 "status": "already_managed_flat",
                 "note": "该局已在币安模拟盘开过仓，当前为空仓，未自动重开",
             }
+        if episode.get("flat"):
+            self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
+            return {
+                "status": "already_flat",
+                "note": "该局在币安模拟盘已结束，未追补开仓",
+            }
+        entry_status = self._pending_entry_status(symbol, episode, expected_side)
+        if entry_status:
+            self._set_episode_state(episode_id, entry_order_status=entry_status)
+            return {
+                "status": "pending_fill",
+                "entry_order_status": entry_status,
+                "note": "币安入场挂单尚未成交，等待成交后自动补挂止损/止盈",
+            }
         self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
         target_leverage = int(self.config["leverage"])
         self._client.set_cross_margin(symbol)
@@ -2010,6 +2109,37 @@ class BinanceExecutionBridge:
             "liquidation_price": filled.get("liquidation_price"),
             "protection": protection,
         }
+
+    def _pending_entry_status(self, symbol: str, episode: dict,
+                              expected_side: str) -> str:
+        """检查本局币安入场挂单是否仍未成交。
+
+        策略本地按 K 线模拟成交，币安测试网撮合可能稍晚。此时不能撤掉
+        入场单并改成市价重开，否则容易产生重复仓位/仓位模式冲突且缺失保护单。
+        """
+        clid = str(episode.get("entry_order_clid") or "")
+        if clid:
+            try:
+                row = self._client.get_order(symbol, clid=clid)
+            except BinanceApiError:
+                row = None
+            if isinstance(row, dict):
+                status = str(row.get("algoStatus") or row.get("status") or "").upper()
+                if status in {"NEW", "TRIGGERED", "PARTIALLY_FILLED",
+                              "FINISHED", "FILLED"}:
+                    return status
+        expected = expected_side.upper()
+        for row in self._bridge_orders(symbol):
+            row_clid = str(row.get("clientOrderId") or "")
+            if not row_clid.startswith("bntE"):
+                continue
+            row_side = str(row.get("side") or "").upper()
+            if row_side and row_side != expected:
+                continue
+            status = str(row.get("algoStatus") or row.get("status") or "").upper()
+            if status in {"NEW", "TRIGGERED", "PARTIALLY_FILLED"}:
+                return status
+        return ""
 
     def _sync_add(self, event: dict) -> dict:
         symbol = event["symbol"]
