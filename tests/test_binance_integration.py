@@ -1161,3 +1161,104 @@ def test_binance_protect_backfills_open_quantity_for_legacy_state(tmp_path):
     bridge._sync_protect(event)
     episode = bridge._episode_state("live_0001")
     assert episode["open_quantity"] == "0.82"
+
+
+class FakeRolloverClient(FakeBinanceClient):
+    def __init__(self, *, available="100", equity="100"):
+        super().__init__()
+        self.available = Decimal(str(available))
+        self.equity = Decimal(str(equity))
+        self.income_rows = []
+
+    def account(self):
+        return {
+            "total_eq": float(self.equity),
+            "usdt_eq": float(self.equity),
+            "usdt_avail": float(self.available),
+            "usdt_wallet": float(self.equity),
+            "upl": 0.0,
+        }
+
+    def income_history(self):
+        return [dict(row) for row in self.income_rows]
+
+
+def test_binance_margin_plan_adds_half_positive_profit(tmp_path):
+    client = FakeRolloverClient(available="100", equity="100")
+    bridge = _bridge(tmp_path, client)
+    bridge._state["rollover"] = {
+        "last_closed_episode_id": "live_0001",
+        "last_closed_net_pnl": 2.0,
+        "rollover_profit_usdt": 1.0,
+    }
+    plan = bridge._margin_plan("SOLUSDT")
+    assert plan["base_margin_usdt"] == pytest.approx(10.0)
+    assert plan["rollover_profit_usdt"] == pytest.approx(1.0)
+    assert plan["planned_margin_usdt"] == pytest.approx(11.0)
+    assert plan["effective_margin_usdt"] == pytest.approx(11.0)
+    assert plan["margin_capped_by_available"] is False
+    quantity, notional = bridge._target_quantity("SOLUSDT", 61.35, plan=plan)
+    assert notional == pytest.approx(55.0)
+    assert quantity == Decimal("0.89")
+    assert bridge.status()["order_notional_usdt"] == pytest.approx(55.0)
+
+
+def test_binance_margin_plan_caps_to_available_balance(tmp_path):
+    client = FakeRolloverClient(available="9.45202833", equity="9.4625146")
+    bridge = _bridge(tmp_path, client)
+    bridge.config["margin_usdt"] = 9.5
+    plan = bridge._margin_plan("SOLUSDT")
+    assert plan["planned_margin_usdt"] == pytest.approx(9.5)
+    assert plan["effective_margin_usdt"] == pytest.approx(9.40)
+    assert plan["margin_capped_by_available"] is True
+    assert plan["margin_fee_reserve_usdt"] == pytest.approx(0.05)
+
+
+def test_binance_finalize_episode_rolls_only_half_net_profit_once(tmp_path):
+    client = FakeRolloverClient(available="100", equity="100")
+    client.income_rows = [
+        {"asset": "USDT", "incomeType": "TRANSFER", "symbol": "", "income": "10"},
+        {"asset": "USDT", "incomeType": "REALIZED_PNL", "symbol": "SOLUSDT", "income": "1.20"},
+        {"asset": "USDT", "incomeType": "COMMISSION", "symbol": "SOLUSDT", "income": "-0.08"},
+        {"asset": "USDT", "incomeType": "REALIZED_PNL", "symbol": "BTCUSDT", "income": "50"},
+    ]
+    bridge = _bridge(tmp_path, client)
+    bridge._set_episode_state(
+        "live_0001",
+        opened=True,
+        income_baseline_usdt="0",
+    )
+    episode = bridge._finalize_episode("live_0001", "SOLUSDT", reason="test")
+    assert episode["pnl_finalized"] is True
+    assert episode["closed_net_pnl"] == pytest.approx(1.12)
+    assert bridge._state["rollover"]["rollover_profit_usdt"] == pytest.approx(0.56)
+
+    client.income_rows.append({
+        "asset": "USDT", "incomeType": "REALIZED_PNL",
+        "symbol": "SOLUSDT", "income": "9",
+    })
+    bridge._finalize_episode("live_0001", "SOLUSDT", reason="again")
+    assert bridge._state["rollover"]["rollover_profit_usdt"] == pytest.approx(0.56)
+
+    reloaded = binance_broker.BinanceExecutionBridge(config_file=tmp_path / "binance.json")
+    assert reloaded._state["rollover"]["last_closed_episode_id"] == "live_0001"
+    assert reloaded._state["rollover"]["rollover_profit_usdt"] == pytest.approx(0.56)
+
+
+def test_binance_finalize_loss_keeps_base_margin_without_negative_rollover(tmp_path):
+    client = FakeRolloverClient(available="100", equity="100")
+    client.income_rows = [
+        {"asset": "USDT", "incomeType": "REALIZED_PNL", "symbol": "SOLUSDT", "income": "-0.4428"},
+        {"asset": "USDT", "incomeType": "COMMISSION", "symbol": "SOLUSDT", "income": "-0.0946854"},
+    ]
+    bridge = _bridge(tmp_path, client)
+    bridge._set_episode_state(
+        "live_0001",
+        opened=True,
+        income_baseline_usdt="0",
+    )
+    episode = bridge._finalize_episode("live_0001", "SOLUSDT", reason="loss")
+    assert episode["closed_net_pnl"] == pytest.approx(-0.5374854)
+    assert bridge._state["rollover"]["rollover_profit_usdt"] == pytest.approx(0.0)
+    plan = bridge._margin_plan("SOLUSDT")
+    assert plan["effective_margin_usdt"] == pytest.approx(10.0)

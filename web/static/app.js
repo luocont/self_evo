@@ -1090,8 +1090,13 @@
         : "空仓";
     const usdtEq = x.usdt_equity ?? x.account_equity;
     const equity = usdtEq == null ? "—" : Number(usdtEq).toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " USDT";
+    const activeMargin = x.effective_margin_usdt ?? x.margin_usdt;
+    const lastNetPnl = x.last_closed_net_pnl;
+    const rollover = Number(x.rollover_profit_usdt || 0);
+    const rolloverNote = lastNetPnl == null ? ""
+      : `；上次平仓净收益 ${Number(lastNetPnl) >= 0 ? "+" : ""}${Number(lastNetPnl).toFixed(4)} USDT，取正收益的一半 ${rollover.toFixed(4)} USDT 加入保证金${x.margin_capped_by_available ? "（本次已按可用余额封顶）" : ""}`;
     const size = x.active
-      ? `保证金 ${x.margin_usdt} USDT × ${x.leverage}x · 名义 ${x.order_notional_usdt} USDT`
+      ? `保证金 ${Number(activeMargin).toFixed(2)} USDT × ${x.leverage}x · 名义 ${Number(x.order_notional_usdt || 0).toFixed(2)} USDT`
       : "—";
     const marginType = x.margin_type === "isolated" ? "逐仓" : x.margin_type === "cross" ? "全仓" : "—";
     const prot = !x.position_side ? (Number(x.entry_orders || 0) > 0
@@ -1116,7 +1121,7 @@
       <div><span>保护单</span><b>${esc(prot)}</b></div>
       <div><span>强平价</span><b>${esc(liq)}</b></div>
       <div><span>最近同步</span><b class="small">${esc(last)}</b></div></div>
-      <div class="muted small">K线和交易信号来自币安公开行情；每次策略信号按单笔 ${esc(x.margin_usdt)} USDT 保证金（${esc(x.leverage)}x 后名义约 ${esc(x.order_notional_usdt)} USDT）在${venue}挂入场单等待成交，成交后挂止损/止盈保护单；不设总金额上限，仅受账户可用余额约束。${esc(x.leverage)}x 下会校验强平价必须晚于策略止损${stopCap}。</div>${err}</div>`;
+      <div class="muted small">K线和交易信号来自币安公开行情；每次策略信号按动态保证金 ${esc(Number(activeMargin).toFixed(2))} USDT（基础 ${esc(Number(x.base_margin_usdt ?? x.margin_usdt).toFixed(2))} USDT + 上次完整平仓净利润正值的 50%${esc(rolloverNote)}；${esc(x.leverage)}x 后名义约 ${esc(Number(x.order_notional_usdt || 0).toFixed(2))} USDT）在${venue}挂入场单等待成交，成交后挂止损/止盈保护单；亏损时不追加、不减少基础保证金，并受可用余额约束。${esc(x.leverage)}x 下会校验强平价必须晚于策略止损${stopCap}。</div>${err}</div>`;
   }
 
   /* ---------------- AI 实时分析（SSE 流式 + 打字机） ---------------- */
