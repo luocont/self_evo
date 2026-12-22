@@ -196,7 +196,7 @@ SOURCES = [("cn_futures", "国内期货"), (DEFAULT_SOURCE, "币安现货"), ("b
 _SOURCE_NAMES = dict(SOURCES)
 _FEEDS = {"cn_futures": CN, DEFAULT_SOURCE: SPOT, "binance": F, "mt5": MT5, "tradingview": TV}
 _BINANCE_SOURCES = {DEFAULT_SOURCE, "binance"}
-_BINANCE_EXECUTION_SYMBOLS = {"SOLUSDT": "SOLUSDT"}
+_BINANCE_EXECUTION_SYMBOLS = {"SOLUSDT": "SOLUSDT", "XAUUSDT": "XAUUSDT"}
 
 
 def _normalize_symbol(symbol: str, source: str) -> str | None:

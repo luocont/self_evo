@@ -331,3 +331,13 @@ def test_reconcile_syncs_exchange_half_close(monkeypatch):
     assert engine._reconcile_binance_execution(force=True) is True
     assert runner.state.position.half_closed is True
     assert runner.state.position.realized_R > 0
+
+
+def test_xauusdt_is_mapped_to_binance_execution():
+    engine = object.__new__(live.LiveEngine)
+    engine.source = "binance"
+    engine.symbol = "XAUUSDT"
+    assert engine._binance_execution_symbol() == "XAUUSDT"
+
+    engine.symbol = "SOLUSDT"
+    assert engine._binance_execution_symbol() == "SOLUSDT"

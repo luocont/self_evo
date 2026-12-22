@@ -362,7 +362,7 @@ def test_binance_signal_transitions_mirror_to_demo(monkeypatch):
     assert calls[-1][0][0] == "close"
 
     calls.clear()
-    engine.symbol = "XAUUSDT"
+    engine.symbol = "BTCUSDT"
     engine._sync_binance_transition(None, False)
     assert calls == []
 
