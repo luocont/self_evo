@@ -1068,6 +1068,144 @@ class BinanceExecutionBridge:
         out["queue_size"] = self._queue.qsize()
         return out
 
+    def _fresh_position_snapshot(self, symbol: str) -> tuple[bool, dict | None, str]:
+        """直接向币安查询最新持仓，并同步刷新页面状态里的仓位字段。"""
+        market = str(symbol or self._market).strip().upper()
+        if self._client is None or not self.enabled:
+            return False, None, self.config_error or "币安合约执行未启用"
+        try:
+            raw, leverage = self._client.position_snapshot(market)
+        except Exception as exc:
+            return False, None, _safe_error(exc)
+        position = None
+        if raw is not None and _decimal(raw.get("quantity"), "0") > 0:
+            position = {
+                "side": str(raw.get("side") or ""),
+                "quantity": float(raw.get("quantity") or 0),
+                "avg_px": float(raw["avg_px"]) if raw.get("avg_px") is not None else None,
+                "upl": raw.get("upl"),
+                "liquidation_price": raw.get("liquidation_price"),
+            }
+        with self._lock:
+            if str(self._status.get("symbol") or "").upper() == market:
+                self._status.update({
+                    "position_side": position["side"] if position else "",
+                    "position_contracts": position["quantity"] if position else 0.0,
+                    "position_avg_px": position["avg_px"] if position else None,
+                    "position_upl": position["upl"] if position else None,
+                    "liquidation_price": position["liquidation_price"] if position else None,
+                })
+                if leverage is not None:
+                    self._status["account_leverage"] = leverage
+        return True, position, ""
+
+    def execution_snapshot(self, episode_id: str, symbol: str | None = None, *,
+                           check_entry_order: bool = True) -> dict:
+        """策略对账快照：以币安真实持仓为准，附带本局挂单/事件执行结果。只读，不下单。"""
+        market = str(symbol or self._market).strip().upper()
+        ok, position, error = self._fresh_position_snapshot(market)
+        with self._lock:
+            episode = dict(self._state.get("episodes", {}).get(episode_id) or {})
+            events = [
+                dict(event) for event in self._state.get("events", {}).values()
+                if isinstance(event, dict) and event.get("episode_id") == episode_id
+            ]
+        events.sort(key=lambda item: float(item.get("created_at") or 0))
+        entry_events = [
+            event for event in events if event.get("action") in {"entry", "add"}
+        ]
+        latest_entry = entry_events[-1] if entry_events else None
+        exit_events = [
+            event for event in events if event.get("action") in {"close", "half"}
+        ]
+        latest_exit = exit_events[-1] if exit_events else None
+        pending_events = [
+            event for event in events if event.get("status") not in _TERMINAL
+        ]
+        rejected = False
+        reject_reason = ""
+        entry_in_flight = False
+        if position is None and latest_entry is not None:
+            event_status = str(latest_entry.get("status") or "")
+            if event_status == "failed":
+                rejected = True
+                reject_reason = str(
+                    latest_entry.get("last_error") or "币安入场挂单失败"
+                )
+            elif event_status == "done":
+                result = latest_entry.get("result") or {}
+                result_status = str(result.get("status") or "").lower()
+                if result_status == "pending":
+                    if check_entry_order and self._client is not None and ok:
+                        row = None
+                        try:
+                            row = self._client.get_order(
+                                market,
+                                order_id=str(latest_entry.get("orderId") or ""),
+                                clid=str(latest_entry.get("clOrdId") or ""),
+                            )
+                        except Exception:
+                            row = None
+                        if isinstance(row, dict):
+                            order_status = str(
+                                row.get("algoStatus") or row.get("status") or ""
+                            ).upper()
+                            if order_status in {
+                                "CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH",
+                            }:
+                                rejected = True
+                                reject_reason = f"币安入场挂单状态 {order_status}"
+                            elif order_status == "FILLED":
+                                rejected = True
+                                reject_reason = "币安入场订单已成交但当前无持仓"
+                            else:
+                                entry_in_flight = True
+                        else:
+                            entry_in_flight = True
+                    else:
+                        entry_in_flight = True
+                elif result_status in {
+                    "already_open", "filled", "already_added", "added",
+                    "already_filled_entry",
+                }:
+                    if episode.get("flat"):
+                        rejected = True
+                        reject_reason = "币安本局已结束且当前无持仓"
+                else:
+                    entry_in_flight = event_status not in _TERMINAL
+            elif event_status in _REPLAYABLE:
+                entry_in_flight = True
+        if (position is None and episode.get("flat")
+                and latest_entry is not None and not rejected):
+            rejected = True
+            reject_reason = str(episode.get("close_reason") or "币安本局已结束")
+        entry_base_quantity = None
+        if episode.get("entry_base_quantity") not in (None, ""):
+            try:
+                entry_base_quantity = float(episode.get("entry_base_quantity"))
+            except (TypeError, ValueError):
+                entry_base_quantity = None
+        return {
+            "ok": ok,
+            "error": error,
+            "enabled": self.enabled,
+            "symbol": market,
+            "position": position,
+            "episode": episode,
+            "latest_entry": latest_entry,
+            "latest_exit": latest_exit,
+            "pending_events": len(pending_events),
+            "entry_in_flight": entry_in_flight,
+            "entry_rejected": rejected,
+            "reject_reason": reject_reason,
+            "entry_base_quantity": entry_base_quantity,
+            "entry_target_units": episode.get("entry_target_units"),
+            "entry_is_add": bool(episode.get("entry_is_add")),
+            "episode_units": episode.get("units"),
+            "episode_half_closed": bool(episode.get("half_closed")),
+            "open_quantity": episode.get("open_quantity"),
+        }
+
     def _persist_config_updates(self, updates: dict) -> None:
         path = Path(self.config_file)
         cleaned = {str(k): int(v) if k in {"leverage", "next_leverage"} else v

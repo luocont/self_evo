@@ -382,6 +382,7 @@ class EpisodeRunner:
         self.decider = decider
         self.use_ticks = use_ticks
         self.allow_same_side_add = allow_same_side_add
+        self.entry_fill_gate = None      # 实盘可选钩子：未获交易所确认时阻止本地成交
         self.episode_id = episode_id
         self.ep: Episode | None = None
         self.done = False
@@ -541,6 +542,8 @@ class EpisodeRunner:
             return False
         if not _fill_pending(st.pending, bar):
             return False
+        if not self._allow_entry_fill(st.pending, is_add=st.position is not None):
+            return False
         o = st.pending
         now_ts = int(_time.time())
         if st.position is not None:
@@ -570,6 +573,139 @@ class EpisodeRunner:
             self._finish_auto_exit(j, bar, exit_px, outcome, intrabar=True)
         elif st.position.half_closed:
             fill["position"] = asdict(st.position)
+        return True
+
+    def _allow_entry_fill(self, order: Order, *, is_add: bool) -> bool:
+        gate = getattr(self, "entry_fill_gate", None)
+        if gate is None:
+            return True
+        return bool(gate(order, is_add))
+
+    def adopt_live_position(self, *, side: str, entry: float, sl: float,
+                            tp1: float, tp2: float, units: float | None = None,
+                            j: int | None = None, bar=None, intrabar: bool = True) -> bool:
+        """交易所确认成交后，把真实成交价和仓位回写到本地引擎。"""
+        import time as _time
+        if self.ep is None or self.done or self.state is None:
+            return False
+        try:
+            entry_px = float(entry)
+            sl_px = float(sl)
+            tp1_px = float(tp1)
+            tp2_px = float(tp2)
+        except (TypeError, ValueError):
+            return False
+        if not all(math.isfinite(x) for x in (entry_px, sl_px, tp1_px, tp2_px)) or entry_px <= 0:
+            return False
+        st = self.state
+        if st.position is not None:
+            if st.position.side != side:
+                return False
+            target_units = max(
+                float(st.position.units or 1.0) + 1.0,
+                float(units or 0.0),
+            )
+            st.position.entry = entry_px
+            st.position.units = target_units
+            st.position.initial_risk = abs(entry_px - float(st.position.sl))
+            st.risk = st.position.initial_risk
+            st.pending = None
+            if j is not None and bar is not None:
+                fill = _snap(
+                    int(j), bar, st, BarDecision("filled"),
+                    extra={"filled_at": entry_px, "intrabar": bool(intrabar),
+                           "settled_at": int(_time.time()), "add": True,
+                           "exchange_sync": True},
+                )
+                self.ep.steps.append(fill)
+            return True
+        risk = abs(entry_px - sl_px)
+        pos = Position(side, entry_px, sl_px, tp1_px, tp2_px,
+                       initial_risk=risk, units=float(units or 1.0))
+        st.risk = risk
+        st.position = pos
+        st.pending = None
+        if j is not None and bar is not None:
+            fill = _snap(
+                int(j), bar, st, BarDecision("filled"),
+                extra={"filled_at": entry_px, "intrabar": bool(intrabar),
+                       "settled_at": int(_time.time()), "exchange_sync": True},
+            )
+            self.ep.steps.append(fill)
+        return True
+
+    def rollback_live_pending(self, j: int | None = None, bar=None, *,
+                              reason: str = "币安拒单，已回滚本地挂单") -> bool:
+        """币安拒单或撤单时，清掉本地挂单并记录一条撤单说明。"""
+        if self.ep is None or self.state.pending is None:
+            return False
+        self.state.pending = None
+        if j is not None and bar is not None:
+            dec = BarDecision("cancel", reason=reason)
+            self.ep.steps.append(_snap(
+                int(j), bar, self.state, dec,
+                extra={"applied": True, "exchange_sync": True,
+                       "rejected_rollback": True},
+            ))
+        return True
+
+    def sync_live_half_closed(self, *, bar=None) -> bool:
+        """币安真实持仓已减半（交易所 TP1 成交）时，同步本地半仓状态。"""
+        import time as _time
+        if self.ep is None or self.done or self.state.position is None:
+            return False
+        pos = self.state.position
+        if pos.half_closed:
+            return False
+        if self.state.pending is not None and self.state.pending.side == pos.side:
+            self.state.pending = None
+        _do_half_tp1(
+            pos,
+            bar_time=int(bar["time"]) if bar is not None and "time" in bar else None,
+            settled_at=int(_time.time()),
+        )
+        return True
+
+    def finish_live_exchange(self, j: int, bar, exit_px: float,
+                             outcome: str = "交易所已平仓") -> bool:
+        """币安实际仓位已平（交易所止损/止盈/人工平仓）时结束本地持仓。"""
+        if self.ep is None or self.done or self.state.position is None:
+            return False
+        self.state.pending = None
+        self._finish_auto_exit(int(j), bar, float(exit_px), outcome, intrabar=True)
+        return True
+
+    def abort_live_phantom(self, j: int | None = None, bar=None, *,
+                           reason: str = "币安无持仓，已回滚未确认成交的本地持仓") -> bool:
+        """交易所从未持有该仓位时，丢弃本地幽灵持仓且不生成经验卡。"""
+        if self.ep is None or self.done:
+            return False
+        if self.state.position is None and self.state.pending is None:
+            return False
+        t = int(self._bars[-1]["time"]) if self._bars else int(self.ep.real_time_start or 0)
+        if bar is not None and "time" in bar:
+            t = int(bar["time"])
+        self.ep.steps.append({
+            "bar_index": int(j if j is not None else (self.ep.start_index or 0)),
+            "t": t,
+            "bar": [float(bar["open"]), float(bar["high"]),
+                    float(bar["low"]), float(bar["close"])] if bar is not None else [0.0, 0.0, 0.0, 0.0],
+            "pending": None,
+            "position": None,
+            "decision": asdict(BarDecision("cancel", reason=reason)),
+            "extra": {"applied": True, "exchange_sync": True,
+                      "phantom_rollback": True},
+        })
+        self.state.pending = None
+        self.state.position = None
+        self.state.risk = 0.0
+        self.ep.outcome = reason
+        self.ep.result_R = None
+        self.ep.gross_R = None
+        self.ep.cost_R = None
+        self.ep.net_R = None
+        self.done = True
+        self._reviews.clear()
         return True
 
     def check_live_exit(self, j: int, bar: dict, *, allow_exit_order: bool = True) -> bool:
@@ -777,7 +913,8 @@ class EpisodeRunner:
                     and st.pending.side == st.position.side)
             )
         )
-        if can_fill_entry and _fill_pending(st.pending, bar):
+        if (can_fill_entry and _fill_pending(st.pending, bar)
+                and self._allow_entry_fill(st.pending, is_add=st.position is not None)):
             o = st.pending
             if st.position is not None:
                 st.pending = None

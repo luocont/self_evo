@@ -306,6 +306,10 @@ class LiveEngine:
         self._offline_end = -1
         self._restored_id = None
         self._save_failed = False
+        self._binance_sync_ts = 0.0
+        self._binance_last_snapshot: dict | None = None
+        self._last_binance_sync_error = ""
+        self._binance_close_pending = False
         self._poll_wakeup = threading.Event()
         self._worker_wakeup = threading.Event()
         LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
@@ -376,9 +380,12 @@ class LiveEngine:
         return self._heat_feeds.get(self.source)
 
     def _binance_execution_symbol(self) -> str | None:
-        if self.source not in _BINANCE_SOURCES:
+        if getattr(self, "source", None) not in _BINANCE_SOURCES:
             return None
-        return _BINANCE_EXECUTION_SYMBOLS.get(self.symbol.upper())
+        symbol = str(getattr(self, "symbol", "") or "").upper()
+        if not symbol:
+            return None
+        return _BINANCE_EXECUTION_SYMBOLS.get(symbol)
 
     def _binance_execution_state(self) -> dict:
         symbol = self._binance_execution_symbol()
@@ -436,7 +443,10 @@ class LiveEngine:
             self.price = price
             self.error = ""
             self.connectivity_failed = False
-        if bin_symbol and self.runner is not None and self.runner.state.position is not None:
+        if bin_symbol and self.runner is not None:
+            self._reconcile_binance_execution(force=True)
+        if (bin_symbol and self.runner is not None and not self.runner.done
+                and self.runner.state.position is not None):
             self._sync_binance_transition(None, False)
             pos = self.runner.state.position
             if self.runner.ep is not None:
@@ -757,9 +767,13 @@ class LiveEngine:
     def _worker_step(self):
         if self.m15 is None or self.switch_req:
             return 1
+        self._reconcile_binance_execution()
         if getattr(self, '_save_failed', False):
             with self.lock:
                 self._save_active()
+        if (self.runner is not None and self.runner.done
+                and getattr(self, "_binance_close_pending", False)):
+            return 1.0
         if self.paused:
             self._decision_requested = False
             return 1
@@ -997,6 +1011,258 @@ class LiveEngine:
             BNB.BRIDGE.enqueue("close", eid, side=previous_position.side,
                                symbol=bin_symbol, price=self.price)
 
+    def _binance_execution_active(self) -> bool:
+        return bool(
+            self._binance_execution_symbol() and BNB.BRIDGE.enabled
+            and BNB.BRIDGE.configured
+        )
+
+    def _binance_entry_fill_gate(self, order, is_add: bool) -> bool:
+        """实盘不允许本地按 K 线直接撮合，成交统一由币安真实持仓对账回写。"""
+        return not self._binance_execution_active()
+
+    @staticmethod
+    def _infer_exchange_outcome(pos, exit_px: float) -> str:
+        if pos.side == "buy":
+            if exit_px <= pos.sl + 1e-9:
+                return "止损"
+            if exit_px >= pos.tp2 - 1e-9:
+                return "止盈"
+        else:
+            if exit_px >= pos.sl - 1e-9:
+                return "止损"
+            if exit_px <= pos.tp2 + 1e-9:
+                return "止盈"
+        return "交易所已平仓"
+
+    def _reconcile_binance_execution(self, *, force: bool = False) -> bool:
+        """定期用币安真实持仓校准本地引擎：确认成交、回滚拒单/幽灵仓、同步交易所平仓。"""
+        bin_symbol = self._binance_execution_symbol()
+        if not bin_symbol or not BNB.BRIDGE.enabled or not BNB.BRIDGE.configured:
+            return False
+        r = self.runner
+        if r is None or r.ep is None:
+            return False
+        now = time.monotonic()
+        if not force and now - getattr(self, "_binance_sync_ts", 0.0) < 1.0:
+            return False
+        with self.lock:
+            st = r.state
+            active_state = st.pending is not None or st.position is not None or r.done
+        if not force and not active_state:
+            return False
+        self._binance_sync_ts = now
+        episode_id = r.ep.episode_id
+        try:
+            snap = BNB.BRIDGE.execution_snapshot(
+                episode_id, bin_symbol, check_entry_order=True,
+            )
+        except Exception as exc:
+            _LOG.warning("币安仓位对账失败：%s", exc)
+            return False
+        self._binance_last_snapshot = snap
+        if not snap.get("ok"):
+            err = str(snap.get("error") or "")
+            if err and err != getattr(self, "_last_binance_sync_error", ""):
+                self._last_binance_sync_error = err
+                _LOG.warning("币安仓位对账暂不可用：%s", err)
+            return False
+        self._last_binance_sync_error = ""
+        position = snap.get("position")
+        exchange_side = str((position or {}).get("side") or "")
+        episode = snap.get("episode") or {}
+        if r.done:
+            if position is None:
+                self._binance_close_pending = False
+                return False
+            self._binance_close_pending = True
+            if episode.get("opened") and not episode.get("flat"):
+                if self.runner is r and r.ep is not None:
+                    BNB.BRIDGE.enqueue(
+                        "close", episode_id, side=exchange_side,
+                        symbol=bin_symbol, price=self.price,
+                    )
+            else:
+                self.error = "币安仍有持仓但本局已结束，已暂停开新局，请人工检查"
+            return False
+        self._binance_close_pending = False
+
+        with self.lock:
+            if self.runner is not r or r.ep is None or r.ep.episode_id != episode_id:
+                return False
+            previous_order = (dataclasses.replace(r.state.pending)
+                              if r.state.pending is not None else None)
+            previous_position = (dataclasses.replace(r.state.position)
+                                 if r.state.position is not None else None)
+            previous_done = r.done
+            previous_half_closed = bool(previous_position and previous_position.half_closed)
+            st = r.state
+            pos, pending = st.position, st.pending
+            df = self.m15
+            bar = self.forming if self.forming is not None else (
+                df.iloc[-1] if df is not None and len(df) else None
+            )
+            bar_index = int(len(df) - 1) if df is not None and len(df) else 0
+            changed = False
+            if pos is None and pending is not None:
+                if position is not None:
+                    if exchange_side == pending.side:
+                        changed = r.adopt_live_position(
+                            side=exchange_side,
+                            entry=float(position.get("avg_px") or pending.entry),
+                            sl=float(episode.get("sl") or pending.sl),
+                            tp1=float(episode.get("tp1") or pending.tp1),
+                            tp2=float(episode.get("tp2") or pending.tp2),
+                            units=float(snap.get("entry_target_units") or 1.0),
+                            j=bar_index if bar is not None else None,
+                            bar=bar,
+                        )
+                    else:
+                        self.error = (
+                            f"币安实际持仓方向 {exchange_side} 与本地挂单方向 {pending.side} 不一致"
+                        )
+                elif snap.get("entry_rejected"):
+                    reason = str(snap.get("reject_reason") or "币安拒单")
+                    changed = r.rollback_live_pending(
+                        bar_index if bar is not None else None, bar,
+                        reason=f"币安拒绝或撤销挂单：{reason}；已回滚本地挂单",
+                    )
+                    if changed:
+                        _LOG.warning("币安拒单，已回滚本地挂单 %s：%s", episode_id, reason)
+            elif pos is None and pending is None:
+                if (position is not None and episode.get("opened")
+                        and not episode.get("flat")
+                        and exchange_side in {"buy", "sell"}
+                        and episode.get("sl") is not None
+                        and episode.get("tp1") is not None
+                        and episode.get("tp2") is not None):
+                    try:
+                        changed = r.adopt_live_position(
+                            side=exchange_side,
+                            entry=float(
+                                position.get("avg_px")
+                                or episode.get("entry_price")
+                                or 0
+                            ),
+                            sl=float(episode["sl"]),
+                            tp1=float(episode["tp1"]),
+                            tp2=float(episode["tp2"]),
+                            units=float(snap.get("episode_units") or 1.0),
+                            j=bar_index if bar is not None else None,
+                            bar=bar,
+                        )
+                    except (TypeError, ValueError):
+                        changed = False
+            elif pos is not None:
+                if position is None:
+                    if episode.get("opened"):
+                        exit_px = float(
+                            bar["close"] if bar is not None
+                            else (self.price if self.price is not None else pos.entry)
+                        )
+                        latest_exit = snap.get("latest_exit") or {}
+                        latest_result = latest_exit.get("result") or {}
+                        if (latest_exit.get("action") == "close"
+                                and latest_result.get("avg_px") is not None):
+                            try:
+                                exit_px = float(latest_result["avg_px"])
+                            except (TypeError, ValueError):
+                                pass
+                        outcome = self._infer_exchange_outcome(pos, exit_px)
+                        if bar is None:
+                            bar = {
+                                "time": int(time.time()), "open": exit_px,
+                                "high": exit_px, "low": exit_px, "close": exit_px,
+                            }
+                        changed = r.finish_live_exchange(
+                            bar_index, bar, exit_px, outcome=outcome,
+                        )
+                        if changed:
+                            _LOG.warning(
+                                "币安实际已无持仓，已结束本地持仓 %s（%s）",
+                                episode_id, outcome,
+                            )
+                    elif not episode.get("opened"):
+                        changed = r.abort_live_phantom(
+                            bar_index if bar is not None else None, bar,
+                            reason="币安无持仓且本局未实际开仓，已回滚本地幽灵持仓",
+                        )
+                        if changed:
+                            _LOG.warning("检测到未确认成交的本地幽灵持仓 %s，已回滚", episode_id)
+                elif exchange_side != pos.side:
+                    self.error = (
+                        f"币安实际持仓方向 {exchange_side} 与本地持仓 {pos.side} 不一致，请人工检查"
+                    )
+                else:
+                    try:
+                        qty = float(position.get("quantity") or 0)
+                        open_qty = float(snap.get("open_quantity") or 0)
+                    except (TypeError, ValueError):
+                        qty, open_qty = 0.0, 0.0
+                    exchange_half = bool(episode.get("half_closed"))
+                    if (not exchange_half and open_qty > 0 and qty > 0
+                            and qty <= open_qty * 0.6 + 1e-12):
+                        exchange_half = True
+                    if exchange_half and not pos.half_closed:
+                        changed = r.sync_live_half_closed(bar=bar)
+                    try:
+                        episode_units = float(snap.get("episode_units") or 0)
+                    except (TypeError, ValueError):
+                        episode_units = 0.0
+                    if (not changed
+                            and episode_units > float(pos.units or 1.0) + 1e-9
+                            and episode_units > 0):
+                        changed = r.adopt_live_position(
+                            side=exchange_side,
+                            entry=float(position.get("avg_px") or pos.entry),
+                            sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                            units=episode_units,
+                            j=bar_index if bar is not None else None,
+                            bar=bar,
+                        )
+                    elif (not changed and pending is not None
+                          and pending.side == pos.side and not pos.half_closed):
+                        try:
+                            base = snap.get("entry_base_quantity")
+                            filled_add = (
+                                snap.get("entry_is_add") and base is not None
+                                and qty > float(base) + 1e-9
+                            )
+                        except (TypeError, ValueError):
+                            filled_add = False
+                        if filled_add:
+                            changed = r.adopt_live_position(
+                                side=exchange_side,
+                                entry=float(position.get("avg_px") or pending.entry),
+                                sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                                units=float(
+                                    snap.get("entry_target_units")
+                                    or (float(pos.units or 1.0) + 1.0)
+                                ),
+                                j=bar_index if bar is not None else None,
+                                bar=bar,
+                            )
+                        elif snap.get("entry_rejected"):
+                            reason = str(snap.get("reject_reason") or "币安拒单")
+                            changed = r.rollback_live_pending(
+                                bar_index if bar is not None else None, bar,
+                                reason=f"币安拒绝或撤销加仓挂单：{reason}；已回滚本地挂单",
+                            )
+            if changed:
+                self._save_active()
+        if changed:
+            self._notify_step_events(
+                previous_order=previous_order,
+                previous_position=previous_position,
+                previous_done=previous_done,
+                previous_half_closed=previous_half_closed,
+                bar_close=float(
+                    self.price if self.price is not None
+                    else (bar["close"] if bar is not None else 0.0)
+                ),
+            )
+        return changed
+
     def _notify_order(self, previous_order):
         msg = self._build_order_msg(previous_order)
         if msg:
@@ -1221,6 +1487,8 @@ class LiveEngine:
         # 本地历史报价属于固定品种和周期，不能用于实时行情的同根先后判定。
         self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=False,
                                     allow_same_side_add=bool(getattr(self, "pyramid_add_enabled", True)))
+        self.runner.entry_fill_gate = self._binance_entry_fill_gate
+        self._binance_last_snapshot = None
 
     def _new_episode_at(self, df, last_idx: int):
         """从指定下标开局（历史回放用）：last_idx 是开局 plan 能看到的最后一根已收盘。
@@ -1719,6 +1987,9 @@ class LiveEngine:
             return _pos(st.position, self.price, st.risk), pend, False
         if st.pending is None:
             return None, None, False
+        if self._binance_execution_active():
+            # 实盘挂单以币安真实成交为准，不再用本地 K 线提前显示“已成交”。
+            return None, dataclasses.asdict(st.pending), False
         if self.forming and not self.queue and not self.ai_busy:
             from sim.engine import _fill_pending, Position
             o = st.pending
