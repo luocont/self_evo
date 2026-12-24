@@ -32,7 +32,7 @@ class BarDecision:
     """逐根决策。action 之一：
     hold（不动）/ place_stop（挂突破单）/ place_limit（挂限价单）/
     cancel（撤单）/ modify（仅延伸未触发的止盈）/ close（尾段浮盈主动平仓）。
-    下单必须给 tp1 和 tp2（tp1 可等于 tp2）；盈亏比由 rules 锁在 [1.0,1.5]。
+    下单必须给 tp1；tp2 为兼容字段并强制等于 tp1；TP1 命中即全平。
     """
     action: str
     side: str = ""        # buy / sell（下单时必填）
@@ -77,6 +77,12 @@ class Position:
     tp1_t: int | None = None          # TP1 平半仓所在 K 线开盘时间戳
     tp1_settled_at: int | None = None # 盘中实时触发 TP1 平半仓的时间戳
     units: float = 1.0                # 同向加仓合并后的等额批次数量
+    ai_tp: float = 0.0                # AI 在越过含费保本线后画出的动态止盈线
+    ai_tp_armed: bool = False         # 本次越线是否已经成功画线
+    ai_tp_cross_count: int = 0        # 同一仓位多次越线重画的次数
+    ai_tp_last_cross_snapshot: dict = field(default_factory=dict)
+    ai_tp_last_reason: str = ""
+    ai_tp_updated_at: int | None = None
 
 
 @dataclass
@@ -143,13 +149,16 @@ def _entry_triggers_up(order: Order) -> bool:
 
 def _fill_pending(order: Order, bar) -> bool:
     """挂单在这根 K 线是否成交（用 OHLC 判断）。"""
+    if str(order.kind).lower() == "market":
+        return True
     if _entry_triggers_up(order):
         return bar["high"] >= order.entry
     return bar["low"] <= order.entry
 
 
 def _entry_bar_exit(pos: Position, order: Order, bar, bar_time: int, *,
-                    use_ticks: bool, settled_at: int | None = None):
+                    use_ticks: bool, settled_at: int | None = None,
+                    ai_managed_exit: bool = False):
     """成交当根只用确知不早于成交的价格推进出场。"""
     up = _entry_triggers_up(order)
 
@@ -160,7 +169,8 @@ def _entry_bar_exit(pos: Position, order: Order, bar, bar_time: int, *,
 
     def at_price(price):
         return _exit_hit(pos, {"low": price, "high": price}, bar_time,
-                         use_ticks=False, settled_at=settled_at)
+                         use_ticks=False, settled_at=settled_at,
+                         ai_managed_exit=ai_managed_exit)
 
     lo, hi, close = bar["low"], bar["high"], bar["close"]
     at_open = triggered(bar["open"])
@@ -174,7 +184,19 @@ def _entry_bar_exit(pos: Position, order: Order, bar, bar_time: int, *,
         # 只有触发方向的极值必然不早于成交；另一侧只用确定在之后的收盘价。
         after_lo, after_hi = (close, hi) if up else (lo, close)
 
-    target = pos.tp2 if pos.half_closed else pos.tp1
+    dynamic_tp = (
+        float(pos.ai_tp)
+        if ai_managed_exit and math.isfinite(float(pos.ai_tp or 0.0))
+        and float(pos.ai_tp or 0.0) > 0
+        else None
+    )
+    if ai_managed_exit:
+        # 无硬止盈：用一个永远不会命中的方向极值占位，目标只留给反向平仓单。
+        target = dynamic_tp if dynamic_tp is not None else (
+            float("inf") if buy else float("-inf")
+        )
+    else:
+        target = pos.tp2 if pos.half_closed else pos.tp1
     sl_certain = after_lo <= pos.sl if buy else after_hi >= pos.sl
     if at_open:
         needs_ticks = sl_certain and (hi >= target if buy else lo <= target)
@@ -204,7 +226,8 @@ def _entry_bar_exit(pos: Position, order: Order, bar, bar_time: int, *,
         return result if result[0] else at_price(close)
 
     # 开盘之后两侧都确认触及却无法排序时，沿用止损优先。
-    return _exit_hit(pos, bar, bar_time, use_ticks=False, settled_at=settled_at)
+    return _exit_hit(pos, bar, bar_time, use_ticks=False, settled_at=settled_at,
+                     ai_managed_exit=ai_managed_exit)
 
 
 def _reverse_exit_price(exit_order: Order, bar) -> float:
@@ -219,7 +242,8 @@ def _reverse_exit_price(exit_order: Order, bar) -> float:
 
 
 def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True,
-              exit_order: Order | None = None, settled_at: int | None = None):
+              exit_order: Order | None = None, settled_at: int | None = None,
+              ai_managed_exit: bool = False):
     """处理持仓在这根 K 线的出场推进，支持半仓 tp1 + tp2 及持仓反向平仓挂单。
     返回 (done, exit_price_for_log, outcome)：
       done=True 表示整单已出场；done=False 表示还有半仓在场（已平 tp1）。
@@ -239,6 +263,34 @@ def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True,
                 sl_px, sl_outcome = rev_px, "反向平仓"
         else:
             rev_target_px = rev_px
+
+    if ai_managed_exit:
+        # AI 动态止盈：越过含费保本线后，价格触及 AI 画出的目标线立即全平。
+        hit_sl = (lo <= sl_px) if buy else (hi >= sl_px)
+        targets = []
+        if math.isfinite(float(pos.ai_tp or 0.0)) and float(pos.ai_tp or 0.0) > 0:
+            targets.append((float(pos.ai_tp), "AI动态止盈"))
+        if rev_target_px is not None:
+            targets.append((rev_target_px, "反向平仓"))
+        hit_targets = [
+            (price, outcome) for price, outcome in targets
+            if ((hi >= price) if buy else (lo <= price))
+        ]
+        target_px, target_outcome = (
+            (min(hit_targets, key=lambda item: item[0]) if buy
+             else max(hit_targets, key=lambda item: item[0]))
+            if hit_targets else (None, "")
+        )
+        if hit_sl and target_px is not None:
+            first = _which_first(pos, bar_time, sl_px, target_px) if use_ticks else "sl"
+            if first == "sl":
+                return True, sl_px, sl_outcome
+            return True, target_px, target_outcome
+        if hit_sl:
+            return True, sl_px, sl_outcome
+        if target_px is not None:
+            return True, target_px, target_outcome
+        return False, None, ""
 
     # 未平半仓前：可能本根同时碰保护侧（止损/反向突破平仓）和目标侧（TP1/反向限价平仓）
     if not pos.half_closed:
@@ -265,12 +317,11 @@ def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True,
             first = _which_first(pos, bar_time, sl_px, pos.tp1) if use_ticks else "sl"
             if first == "sl":
                 return True, sl_px, sl_outcome
-            # tp1 先到：平半仓，继续看剩半仓
-            _do_half_tp1(pos, bar_time=bar_time, settled_at=settled_at)
+            return True, pos.tp1, "止盈"
         elif hit_sl:
             return True, sl_px, sl_outcome
         elif hit_tp1:
-            _do_half_tp1(pos, bar_time=bar_time, settled_at=settled_at)
+            return True, pos.tp1, "止盈"
         else:
             return False, None, ""
 
@@ -320,6 +371,11 @@ def _merge_add_position(pos: Position, order: Order) -> float:
     pos.entry = (float(pos.entry) * old_units + float(order.entry)) / new_units
     pos.units = new_units
     pos.initial_risk = abs(pos.entry - pos.sl)
+    pos.ai_tp = 0.0
+    pos.ai_tp_armed = False
+    pos.ai_tp_last_cross_snapshot = {}
+    pos.ai_tp_last_reason = ""
+    pos.ai_tp_updated_at = None
     return pos.initial_risk
 
 
@@ -375,13 +431,15 @@ class EpisodeRunner:
     """
 
     def __init__(self, decider: Decider, episode_id: str, *, use_ticks: bool = True,
-                 costs: ExecutionCosts | None = None, allow_same_side_add: bool = True):
+                 costs: ExecutionCosts | None = None, allow_same_side_add: bool = True,
+                 ai_managed_exit: bool = False):
         self.costs = costs or ExecutionCosts()
         self._reviews = []
         self._bars = []
         self.decider = decider
         self.use_ticks = use_ticks
         self.allow_same_side_add = allow_same_side_add
+        self.ai_managed_exit = bool(ai_managed_exit)
         self.entry_fill_gate = None      # 实盘可选钩子：未获交易所确认时阻止本地成交
         self.episode_id = episode_id
         self.ep: Episode | None = None
@@ -506,10 +564,12 @@ class EpisodeRunner:
                 pos = Position(order.side, order.entry, order.sl, order.tp1, order.tp2,
                                initial_risk=st.risk)
                 entry_order, order = order, None
-                result = _entry_bar_exit(pos, entry_order, bar, t, use_ticks=self.use_ticks)
+                result = _entry_bar_exit(pos, entry_order, bar, t, use_ticks=self.use_ticks,
+                                         ai_managed_exit=self.ai_managed_exit)
             else:
                 exit_order = order if (order is not None and order.side != pos.side) else None
-                result = _exit_hit(pos, bar, t, use_ticks=self.use_ticks, exit_order=exit_order)
+                result = _exit_hit(pos, bar, t, use_ticks=self.use_ticks, exit_order=exit_order,
+                                   ai_managed_exit=self.ai_managed_exit)
             done, px, outcome = result
             if done:
                 break
@@ -565,7 +625,8 @@ class EpisodeRunner:
                      extra={"filled_at": o.entry, "intrabar": True, "settled_at": now_ts})
         self.ep.steps.append(fill)
         done, exit_px, outcome = _entry_bar_exit(
-            st.position, o, bar, int(bar["time"]), use_ticks=False, settled_at=now_ts
+            st.position, o, bar, int(bar["time"]), use_ticks=False, settled_at=now_ts,
+            ai_managed_exit=self.ai_managed_exit
         )
         if done:
             self._bars.append({k: float(bar[k]) if k != "time" else int(bar[k])
@@ -608,6 +669,11 @@ class EpisodeRunner:
             st.position.entry = entry_px
             st.position.units = target_units
             st.position.initial_risk = abs(entry_px - float(st.position.sl))
+            st.position.ai_tp = 0.0
+            st.position.ai_tp_armed = False
+            st.position.ai_tp_last_cross_snapshot = {}
+            st.position.ai_tp_last_reason = ""
+            st.position.ai_tp_updated_at = None
             st.risk = st.position.initial_risk
             st.pending = None
             if j is not None and bar is not None:
@@ -667,12 +733,53 @@ class EpisodeRunner:
         return True
 
     def finish_live_exchange(self, j: int, bar, exit_px: float,
-                             outcome: str = "交易所已平仓") -> bool:
+                             outcome: str = "交易所已平仓",
+                             *, record_result: bool = True) -> bool:
         """币安实际仓位已平（交易所止损/止盈/人工平仓）时结束本地持仓。"""
         if self.ep is None or self.done or self.state.position is None:
             return False
         self.state.pending = None
-        self._finish_auto_exit(int(j), bar, float(exit_px), outcome, intrabar=True)
+        if record_result:
+            self._finish_auto_exit(int(j), bar, float(exit_px), outcome, intrabar=True)
+        else:
+            import time as _time
+            extra = {
+                "exit": float(exit_px),
+                "outcome": outcome,
+                "half_closed": self.state.position.half_closed,
+                "intrabar": True,
+                "settled_at": int(_time.time()),
+                "market_switch": True,
+                "exchange_sync": True,
+            }
+            self.ep.steps.append(_snap(
+                int(j), bar, self.state, BarDecision("auto_exit"), extra=extra,
+            ))
+            self.ep.outcome = outcome
+            self.done = True
+        return True
+
+    def finish_live_entry_closed(self, j: int, bar, exit_px: float,
+                                 outcome: str = "成交后交易所平仓") -> bool:
+        """本地仍记为挂单，但币安已成交并紧急平仓时，直接结束本局。"""
+        if self.ep is None or self.done:
+            return False
+        self.state.pending = None
+        import time as _time
+        extra = {
+            "exit": float(exit_px),
+            "outcome": outcome,
+            "half_closed": False,
+            "intrabar": True,
+            "settled_at": int(_time.time()),
+            "exchange_sync": True,
+            "filled_canceled": True,
+        }
+        self.ep.steps.append(_snap(
+            int(j), bar, self.state, BarDecision("auto_exit"), extra=extra,
+        ))
+        self.ep.outcome = outcome
+        self.done = True
         return True
 
     def abort_live_phantom(self, j: int | None = None, bar=None, *,
@@ -721,6 +828,7 @@ class EpisodeRunner:
         done, exit_px, outcome = _exit_hit(
             st.position, bar, bar_time, use_ticks=False,
             exit_order=exit_order, settled_at=int(_time.time()),
+            ai_managed_exit=self.ai_managed_exit,
         )
         if done:
             st.pending = None
@@ -890,7 +998,8 @@ class EpisodeRunner:
         if st.position is not None:
             exit_order = st.pending if (st.pending is not None and st.pending.side != st.position.side) else None
             done, exit_px, outcome = _exit_hit(
-                st.position, bar, bar_time, use_ticks=self.use_ticks, exit_order=exit_order
+                st.position, bar, bar_time, use_ticks=self.use_ticks, exit_order=exit_order,
+                ai_managed_exit=self.ai_managed_exit,
             )
             if done:
                 st.pending = None
@@ -925,7 +1034,8 @@ class EpisodeRunner:
                 )
                 self.ep.steps.append(fill)
                 done, exit_px, outcome = _entry_bar_exit(
-                    st.position, o, bar, bar_time, use_ticks=self.use_ticks
+                    st.position, o, bar, bar_time, use_ticks=self.use_ticks,
+                    ai_managed_exit=self.ai_managed_exit
                 )
                 if done:
                     self._finish_auto_exit(j, bar, exit_px, outcome)
@@ -938,7 +1048,8 @@ class EpisodeRunner:
             fill = _snap(j, bar, st, BarDecision("filled"), extra={"filled_at": o.entry})
             self.ep.steps.append(fill)
             done, exit_px, outcome = _entry_bar_exit(st.position, o, bar, bar_time,
-                                                     use_ticks=self.use_ticks)
+                                                     use_ticks=self.use_ticks,
+                                                     ai_managed_exit=self.ai_managed_exit)
             if done:
                 self._finish_auto_exit(j, bar, exit_px, outcome)
             elif st.position.half_closed:
@@ -964,6 +1075,7 @@ class EpisodeRunner:
             "round_no": round_no,
             "max_bars": C.MAX_BARS,
             "close_from_bar": C.TIMEOUT_CLOSE_FROM_BAR,
+            "ai_managed_exit": bool(self.ai_managed_exit),
             "mark_price": float(price),
             "has_position": self.state.position is not None,
         }
@@ -982,7 +1094,9 @@ class EpisodeRunner:
                 gross_R=gross_r,
                 net_R=net_r,
                 close_allowed=(
-                    round_no >= C.TIMEOUT_CLOSE_FROM_BAR and net_r > 0
+                    (not self.ai_managed_exit
+                     and round_no >= C.TIMEOUT_CLOSE_FROM_BAR)
+                    and net_r > 0
                 ),
             )
         return ctx
@@ -993,11 +1107,18 @@ class EpisodeRunner:
         if callable(setter):
             setter(self.decision_context(price))
 
-    def _validate_close(self, round_no: int, price: float) -> tuple[bool, str]:
+    def _validate_close(self, round_no: int, price: float,
+                        *, manual: bool = False) -> tuple[bool, str]:
         pos = self.state.position
         if pos is None:
             return False, "未持仓，不能主动平仓。"
-        if round_no < C.TIMEOUT_CLOSE_FROM_BAR:
+        if self.ai_managed_exit and not manual:
+            return False, (
+                "当前由越保本线后生成的 AI 动态止盈线管理仓位，"
+                "不能按每根收盘 K 线主动 close；只能等待价格触及动态止盈线、"
+                "止损、反向平仓触发单或最终超时保护。"
+            )
+        if not self.ai_managed_exit and round_no < C.TIMEOUT_CLOSE_FROM_BAR:
             return False, (
                 f"当前第 {round_no} 轮，尚未到第 {C.TIMEOUT_CLOSE_FROM_BAR} 轮尾段锁盈窗口，"
                 "不能主动平仓。"
@@ -1012,6 +1133,11 @@ class EpisodeRunner:
                 "不满足浮盈锁利条件，不能主动平仓。"
             )
         side_txt = "多" if pos.side == "buy" else "空"
+        if self.ai_managed_exit:
+            return True, (
+                f"含费保本线上方 AI 动态止盈：{side_txt}单按当前收盘价 {price:g} 平仓，"
+                f"当前浮动 {leg_r:+.3f}R，预计本局净收益 {net_r:+.3f}R（已扣手续费）。"
+            )
         return True, (
             f"第 {round_no} 轮尾段浮盈锁利：{side_txt}单按当前收盘价 {price:g} 平仓，"
             f"当前浮动 {leg_r:+.3f}R，预计本局净收益 {net_r:+.3f}R（已扣估算成本）。"
@@ -1034,7 +1160,9 @@ class EpisodeRunner:
         close_outcome = ""
         if dec.action == "close":
             price = float(bar["close"])
-            close_ok, close_note = self._validate_close(round_no, price)
+            close_ok, close_note = self._validate_close(
+                round_no, price, manual=manual
+            )
             dec.side = st.position.side if st.position is not None else ""
             dec.entry = dec.sl = dec.tp1 = dec.tp2 = 0.0
             dec.reason = close_note + (
@@ -1043,9 +1171,15 @@ class EpisodeRunner:
             if close_ok:
                 st.pending = None
                 close_px = price
-                close_outcome = "尾段浮盈平仓"
+                close_outcome = "AI浮盈平仓" if self.ai_managed_exit else "尾段浮盈平仓"
         else:
-            _apply_decision(dec, st, allow_same_side_add=self.allow_same_side_add)
+            atr_value = float(bar["atr"]) if "atr" in bar else None
+            if atr_value is not None and not math.isfinite(atr_value):
+                atr_value = None
+            _apply_decision(
+                dec, st, allow_same_side_add=self.allow_same_side_add,
+                atr=atr_value, ai_managed_exit=self.ai_managed_exit,
+            )
         # 每根用 AI 重判的支撑/阻力更新区间带（只更新显示参考，不动已有挂单/持仓）。
         self._update_zone(dec, bar)
         trace = getattr(self.decider, "last_trace", None)
@@ -1138,12 +1272,17 @@ def _rezone(df, decider, j, prev_atr):
     return new_plan, upper_band, lower_band, new_atr
 
 
-def _apply_decision(dec: BarDecision, state: EpisodeState, *, allow_same_side_add: bool = True):
+def _apply_decision(dec: BarDecision, state: EpisodeState, *,
+                    allow_same_side_add: bool = True, atr: float | None = None,
+                    ai_managed_exit: bool = False):
     from . import rules
     a = dec.action
     if a in ("place_stop", "place_limit") and state.position is None:
         try:
-            sl, tp1, tp2 = rules.enforce(dec.side, dec.entry, dec.sl, dec.tp1, dec.tp2)
+            sl, tp1, tp2 = rules.enforce(
+                dec.side, dec.entry, dec.sl, dec.tp1, dec.tp2,
+                atr=atr, ai_managed_exit=ai_managed_exit,
+            )
         except rules.RuleError:
             return  # 非法下单 -> 当作不动
         dec.sl, dec.tp1, dec.tp2 = sl, tp1, tp2  # 回写，便于落盘记录修正后的值
@@ -1162,7 +1301,8 @@ def _apply_decision(dec: BarDecision, state: EpisodeState, *, allow_same_side_ad
                 return
             try:
                 sl, tp1, tp2 = rules.enforce(
-                    dec.side, dec.entry, dec.sl, dec.tp1, dec.tp2
+                    dec.side, dec.entry, dec.sl, dec.tp1, dec.tp2,
+                    atr=atr, ai_managed_exit=ai_managed_exit,
                 )
             except rules.RuleError:
                 return
@@ -1189,7 +1329,7 @@ def _apply_decision(dec: BarDecision, state: EpisodeState, *, allow_same_side_ad
     elif a == "modify":
         # 不再调用开仓的盈亏比修正，否则延伸 TP1 会连带移动止损。
         p = state.position
-        requested = {'tp1': dec.tp1, 'tp2': dec.tp2}
+        requested_tp = dec.tp1 or dec.tp2
         notes = []
         if p and dec.sl and dec.sl != p.sl:
             notes.append('止损已锁定')
@@ -1200,23 +1340,19 @@ def _apply_decision(dec: BarDecision, state: EpisodeState, *, allow_same_side_ad
             return
         dec.side = p.side
         direction = 1 if p.side == 'buy' else -1
-        # 先处理远端，允许一次将两个目标一起外移，但不自动移动未指定的目标。
-        for field in ('tp2', 'tp1'):
-            price = requested[field]
-            old = getattr(p, field)
-            if not price or price == old:
-                continue
-            label = field.upper()
-            if field == 'tp1' and p.half_closed:
+        price = requested_tp
+        old = p.tp1
+        if price and price != old:
+            if p.half_closed:
                 notes.append('TP1 已触发')
             elif not math.isfinite(price) or price <= 0 or direction * (price - old) <= 0:
-                notes.append(f'{label} 只能向盈利方向延伸')
-            elif field == 'tp1' and direction * (price - p.tp2) > 0:
-                notes.append('TP1 不可越过 TP2')
+                notes.append('TP1 只能向盈利方向延伸')
             else:
-                setattr(p, field, price)
-                setattr(dec, field, price)
-                notes.append(f'{label} {old} → {price}')
+                p.tp1 = price
+                p.tp2 = price
+                dec.tp1 = price
+                dec.tp2 = price
+                notes.append(f'TP1 {old} → {price}')
         dec.reason = ('；'.join(notes) or '未提供更远的止盈目标') + '。' + dec.reason
     # close 由 EpisodeRunner 在尾段校验并结算；hold 不动
 

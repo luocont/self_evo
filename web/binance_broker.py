@@ -17,7 +17,7 @@ import queue
 import tempfile
 import threading
 import time
-from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
@@ -195,6 +195,13 @@ def load_config(path: Path | None = None) -> dict:
     )
     symbol = str(raw.get("symbol") or "SOLUSDT").strip().upper()
     configured_enabled = raw.get("enabled", not live)
+    raw_symbol_settings = raw.get("symbol_settings")
+    symbol_settings = {}
+    if isinstance(raw_symbol_settings, dict):
+        for raw_symbol, values in raw_symbol_settings.items():
+            key = str(raw_symbol or "").strip().upper()
+            if key and isinstance(values, dict):
+                symbol_settings[key] = dict(values)
     return {
         "api_key": str(api_key).strip(),
         "secret_key": str(secret_key).strip(),
@@ -209,6 +216,7 @@ def load_config(path: Path | None = None) -> dict:
         "next_leverage": next_leverage,
         "max_stop_pct": max_stop_pct,
         "symbol": symbol,
+        "symbol_settings": symbol_settings,
         "base": base,
         "base_error": base_error,
         "config_path": str(path),
@@ -227,6 +235,12 @@ def _floor_step(amount: Decimal, step: Decimal) -> Decimal:
     if amount <= 0 or step <= 0:
         return Decimal("0")
     return (amount / step).to_integral_value(rounding=ROUND_FLOOR) * step
+
+
+def _ceil_step(amount: Decimal, step: Decimal) -> Decimal:
+    if amount <= 0 or step <= 0:
+        return Decimal("0")
+    return (amount / step).to_integral_value(rounding=ROUND_CEILING) * step
 
 
 def _fmt_qty(size: Decimal, step: Decimal) -> str:
@@ -875,6 +889,7 @@ class BinanceExecutionBridge:
         self._client = BinanceClient(self.config) if self.configured else None
         self._lock = threading.RLock()
         self._config_lock = threading.Lock()
+        self._settings_lock = threading.RLock()
         self._leverage_lock = threading.Lock()
         self._start_lock = threading.Lock()
         self._queue: queue.Queue[dict] = queue.Queue()
@@ -947,6 +962,49 @@ class BinanceExecutionBridge:
             "order_error": "",
             "last_error": self.config_error,
         }
+        self._status_defaults = dict(self._status)
+        self._symbol_status: dict[str, dict] = {}
+        self._tracked_markets: set[str] = {self._market}
+
+    def _new_symbol_status(self, symbol: str) -> dict:
+        market = str(symbol or self._market).strip().upper()
+        out = dict(self._status_defaults)
+        for key in (
+            "connected", "account_equity", "usdt_equity", "usdt_available",
+        ):
+            out[key] = self._status.get(key)
+        settings = self._symbol_settings(market)
+        plan = self._margin_plan(market, account=None, allow_fetch=False)
+        out.update({
+            "symbol": market,
+            "leverage": settings["leverage"],
+            "next_leverage": settings["next_leverage"],
+            **self._margin_status_fields(plan, market),
+        })
+        return out
+
+    def _symbol_status_entry(self, symbol: str) -> dict:
+        market = str(symbol or self._market).strip().upper()
+        with self._lock:
+            entry = self._symbol_status.get(market)
+            if entry is None:
+                entry = self._new_symbol_status(market)
+                self._symbol_status[market] = entry
+            self._tracked_markets.add(market)
+            return entry
+
+    def _update_symbol_status(self, market_symbol: str, **fields) -> dict:
+        market = str(market_symbol or self._market).strip().upper()
+        with self._lock:
+            entry = self._symbol_status.get(market)
+            if entry is None:
+                entry = self._new_symbol_status(market)
+                self._symbol_status[market] = entry
+            entry.update(fields)
+            self._tracked_markets.add(market)
+            if self._market == market:
+                self._status = dict(entry)
+            return dict(entry)
 
     def _load_state(self) -> dict:
         try:
@@ -956,16 +1014,20 @@ class BinanceExecutionBridge:
                     data["episodes"] = {}
                 if not isinstance(data.get("rollover"), dict):
                     data["rollover"] = {}
+                if not isinstance(data.get("rollovers"), dict):
+                    data["rollovers"] = {}
                 return data
         except (OSError, ValueError):
             pass
-        return {"version": 3, "events": {}, "episodes": {}, "rollover": {}}
+        return {"version": 3, "events": {}, "episodes": {}, "rollover": {}, "rollovers": {}}
 
     def _save_state(self) -> None:
         with self._lock:
             self._state["version"] = 3
             if not isinstance(self._state.get("rollover"), dict):
                 self._state["rollover"] = {}
+            if not isinstance(self._state.get("rollovers"), dict):
+                self._state["rollovers"] = {}
             self._state["updated_at"] = time.time()
             episodes = self._state.get("episodes")
             if isinstance(episodes, dict) and len(episodes) > 100:
@@ -989,7 +1051,10 @@ class BinanceExecutionBridge:
                     pass
                 os.replace(tmp, self.state_file)
             except OSError as exc:
-                self._status["order_error"] = f"桥接状态保存失败：{type(exc).__name__}"
+                self._update_symbol_status(
+                    self._market,
+                    order_error=f"桥接状态保存失败：{type(exc).__name__}",
+                )
 
     def _persist_event(self, event: dict) -> None:
         with self._lock:
@@ -1012,6 +1077,9 @@ class BinanceExecutionBridge:
                 return
             self._started = True
             with self._lock:
+                for item in self._state["events"].values():
+                    if isinstance(item, dict) and item.get("symbol"):
+                        self._tracked_markets.add(str(item["symbol"]).upper())
                 pending = [
                     dict(event) for event in self._state["events"].values()
                     if event.get("status") in _REPLAYABLE
@@ -1032,6 +1100,8 @@ class BinanceExecutionBridge:
         normalized = str(symbol or self._market).strip().upper()
         with self._lock:
             self._market = normalized
+            self._tracked_markets.add(normalized)
+            self._status = dict(self._symbol_status_entry(normalized))
             self._status["symbol"] = normalized
         if self.enabled:
             self._ensure_worker()
@@ -1039,12 +1109,17 @@ class BinanceExecutionBridge:
     def status(self, symbol: str | None = None) -> dict:
         if symbol:
             self.set_market(symbol)
+        market = str(symbol or self._market).strip().upper()
+        settings = self._symbol_settings(market)
         with self._lock:
+            entry = self._symbol_status_entry(market)
             pending = sum(
                 1 for event in self._state["events"].values()
-                if event.get("status") not in _TERMINAL
+                if isinstance(event, dict)
+                and str(event.get("symbol") or "").upper() == market
+                and event.get("status") not in _TERMINAL
             )
-            out = dict(self._status)
+            out = dict(entry)
             account = None
             if (out.get("usdt_available") is not None
                     and out.get("usdt_equity") is not None):
@@ -1052,14 +1127,15 @@ class BinanceExecutionBridge:
                     "usdt_avail": out.get("usdt_available"),
                     "usdt_eq": out.get("usdt_equity"),
                 }
-            out["leverage"] = int(self.config.get("leverage", 5))
-            out["next_leverage"] = self._desired_next_leverage()
+            out["symbol"] = market
+            out["leverage"] = settings["leverage"]
+            out["next_leverage"] = settings["next_leverage"]
         plan = self._margin_plan(
-            out.get("symbol") or self._market,
+            market,
             account=account,
             allow_fetch=False,
         )
-        out.update(self._margin_status_fields(plan))
+        out.update(self._margin_status_fields(plan, market))
         out["last_error"] = (
             out.get("order_error") or out.get("refresh_error")
             or out.get("leverage_sync_error") or self.config_error or ""
@@ -1087,16 +1163,16 @@ class BinanceExecutionBridge:
                 "liquidation_price": raw.get("liquidation_price"),
             }
         with self._lock:
-            if str(self._status.get("symbol") or "").upper() == market:
-                self._status.update({
-                    "position_side": position["side"] if position else "",
-                    "position_contracts": position["quantity"] if position else 0.0,
-                    "position_avg_px": position["avg_px"] if position else None,
-                    "position_upl": position["upl"] if position else None,
-                    "liquidation_price": position["liquidation_price"] if position else None,
-                })
-                if leverage is not None:
-                    self._status["account_leverage"] = leverage
+            fields = {
+                "position_side": position["side"] if position else "",
+                "position_contracts": position["quantity"] if position else 0.0,
+                "position_avg_px": position["avg_px"] if position else None,
+                "position_upl": position["upl"] if position else None,
+                "liquidation_price": position["liquidation_price"] if position else None,
+            }
+            if leverage is not None:
+                fields["account_leverage"] = leverage
+            self._update_symbol_status(market, **fields)
         return True, position, ""
 
     def execution_snapshot(self, episode_id: str, symbol: str | None = None, *,
@@ -1116,7 +1192,13 @@ class BinanceExecutionBridge:
         ]
         latest_entry = entry_events[-1] if entry_events else None
         exit_events = [
-            event for event in events if event.get("action") in {"close", "half"}
+            event for event in events
+            if event.get("action") in {"close", "half"}
+            or (
+                event.get("action") == "cancel_entry"
+                and str((event.get("result") or {}).get("status") or "")
+                == "closed_filled_entry"
+            )
         ]
         latest_exit = exit_events[-1] if exit_events else None
         pending_events = [
@@ -1125,6 +1207,17 @@ class BinanceExecutionBridge:
         rejected = False
         reject_reason = ""
         entry_in_flight = False
+        entry_closed = False
+        entry_close_reason = ""
+        entry_close_price = None
+
+        def _avg_price(value) -> float | None:
+            try:
+                parsed = float(value)
+            except (TypeError, ValueError):
+                return None
+            return parsed if math.isfinite(parsed) and parsed > 0 else None
+
         if position is None and latest_entry is not None:
             event_status = str(latest_entry.get("status") or "")
             if event_status == "failed":
@@ -1156,8 +1249,17 @@ class BinanceExecutionBridge:
                                 rejected = True
                                 reject_reason = f"币安入场挂单状态 {order_status}"
                             elif order_status == "FILLED":
-                                rejected = True
-                                reject_reason = "币安入场订单已成交但当前无持仓"
+                                if episode.get("flat"):
+                                    entry_closed = True
+                                    entry_close_reason = str(
+                                        episode.get("close_reason") or "交易所已平仓"
+                                    )
+                                    entry_close_price = _avg_price(
+                                        row.get("avgPrice") or row.get("price")
+                                    )
+                                else:
+                                    rejected = True
+                                    reject_reason = "币安入场订单已成交但当前无持仓"
                             else:
                                 entry_in_flight = True
                         else:
@@ -1169,16 +1271,36 @@ class BinanceExecutionBridge:
                     "already_filled_entry",
                 }:
                     if episode.get("flat"):
+                        entry_closed = True
+                        entry_close_reason = str(
+                            episode.get("close_reason") or "交易所已平仓"
+                        )
+                        entry_close_price = _avg_price(
+                            result.get("avg_px") or result.get("avgPrice")
+                            or result.get("price")
+                        )
+                    else:
                         rejected = True
-                        reject_reason = "币安本局已结束且当前无持仓"
+                        reject_reason = "币安入场订单已成交但当前无持仓"
                 else:
                     entry_in_flight = event_status not in _TERMINAL
             elif event_status in _REPLAYABLE:
                 entry_in_flight = True
         if (position is None and episode.get("flat")
-                and latest_entry is not None and not rejected):
-            rejected = True
-            reject_reason = str(episode.get("close_reason") or "币安本局已结束")
+                and latest_entry is not None
+                and not rejected and not entry_closed):
+            entry_closed = True
+            entry_close_reason = str(episode.get("close_reason") or "币安本局已结束")
+        if entry_closed and entry_close_price is None:
+            for event in reversed(events):
+                result = event.get("result") or {}
+                if str(result.get("status") or "") != "closed_filled_entry":
+                    continue
+                entry_close_price = _avg_price(
+                    result.get("avg_px") or result.get("avgPrice")
+                )
+                if entry_close_price is not None:
+                    break
         entry_base_quantity = None
         if episode.get("entry_base_quantity") not in (None, ""):
             try:
@@ -1198,6 +1320,9 @@ class BinanceExecutionBridge:
             "entry_in_flight": entry_in_flight,
             "entry_rejected": rejected,
             "reject_reason": reject_reason,
+            "entry_closed": entry_closed,
+            "entry_close_reason": entry_close_reason,
+            "entry_close_price": entry_close_price,
             "entry_base_quantity": entry_base_quantity,
             "entry_target_units": episode.get("entry_target_units"),
             "entry_is_add": bool(episode.get("entry_is_add")),
@@ -1246,17 +1371,65 @@ class BinanceExecutionBridge:
         with self._lock:
             self.config.update(cleaned)
 
-    def _desired_next_leverage(self) -> int:
+    def _symbol_settings(self, symbol: str | None = None) -> dict:
+        market = str(symbol or self._market).strip().upper()
+        with self._lock:
+            rows = self.config.get("symbol_settings")
+            row = dict(rows.get(market) or {}) if isinstance(rows, dict) else {}
+            try:
+                leverage = int(row.get("leverage", self.config.get("leverage", 5)))
+            except (TypeError, ValueError):
+                leverage = int(self.config.get("leverage", 5) or 5)
+            try:
+                next_leverage = int(row.get(
+                    "next_leverage",
+                    self.config.get("next_leverage", leverage),
+                ))
+            except (TypeError, ValueError):
+                next_leverage = leverage
+            try:
+                margin = float(row.get("margin_usdt", self.config.get("margin_usdt", 10.0)))
+            except (TypeError, ValueError):
+                margin = float(self.config.get("margin_usdt", 10.0) or 10.0)
+        return {
+            "leverage": min(max(leverage, 1), 125),
+            "next_leverage": min(max(next_leverage, 1), 125),
+            "margin_usdt": min(max(margin, 1.0), 10000.0),
+        }
+
+    def _persist_symbol_config_updates(self, symbol: str, **updates) -> dict:
+        market = str(symbol or self._market).strip().upper()
+        with self._settings_lock:
+            with self._lock:
+                current = self.config.get("symbol_settings")
+                rows = dict(current) if isinstance(current, dict) else {}
+                row = dict(rows.get(market) or {})
+                row.update(updates)
+                rows[market] = row
+            self._persist_config_updates({"symbol_settings": rows})
+        return self._symbol_settings(market)
+
+    def _rollover_state(self, symbol: str) -> dict:
+        market = str(symbol or self._market).strip().upper()
+        with self._lock:
+            rows = self._state.get("rollovers")
+            if isinstance(rows, dict) and isinstance(rows.get(market), dict):
+                return dict(rows[market])
+            legacy = self._state.get("rollover")
+            legacy_market = str(self.config.get("symbol") or "").strip().upper()
+            if market == legacy_market and isinstance(legacy, dict) and legacy:
+                return dict(legacy)
+        return {}
+
+    def _desired_next_leverage(self, symbol: str | None = None) -> int:
         try:
-            value = int(self.config.get(
-                "next_leverage", self.config.get("leverage", 5)
-            ))
+            value = int(self._symbol_settings(symbol).get("next_leverage", 5))
         except (TypeError, ValueError):
-            value = int(self.config.get("leverage", 5) or 5)
+            value = 5
         return min(max(value, 1), 125)
 
     def _episode_leverage(self, episode_id: str, *, position: dict | None = None,
-                          prefer_next: bool = False) -> int:
+                          prefer_next: bool = False, symbol: str | None = None) -> int:
         episode = self._episode_state(episode_id)
         try:
             recorded = int(episode.get("leverage"))
@@ -1272,22 +1445,23 @@ class BinanceExecutionBridge:
             except (TypeError, ValueError):
                 pass
         if prefer_next:
-            return self._desired_next_leverage()
-        return int(self.config.get("leverage", 5) or 5)
+            return self._desired_next_leverage(symbol)
+        return int(self._symbol_settings(symbol).get("leverage", 5) or 5)
 
     def _sync_active_leverage_to_status(self, leverage: int, *,
+                                        symbol: str | None = None,
                                         account_leverage: int | None = None) -> None:
-        with self._lock:
-            update = {
-                "leverage": int(leverage),
-                "next_leverage": self._desired_next_leverage(),
-                "leverage_sync_error": "",
-            }
-            if account_leverage is not None:
-                update["account_leverage"] = float(account_leverage)
-            self._status.update(update)
+        market = str(symbol or self._market).strip().upper()
+        update = {
+            "leverage": int(leverage),
+            "next_leverage": self._desired_next_leverage(market),
+            "leverage_sync_error": "",
+        }
+        if account_leverage is not None:
+            update["account_leverage"] = float(account_leverage)
+        self._update_symbol_status(market, **update)
 
-    def set_next_leverage(self, leverage: object) -> dict:
+    def set_next_leverage(self, leverage: object, symbol: str | None = None) -> dict:
         try:
             parsed = Decimal(str(leverage))
             if not parsed.is_finite() or parsed != parsed.to_integral_value():
@@ -1299,27 +1473,37 @@ class BinanceExecutionBridge:
             return {"ok": False, "error": "杠杆倍数必须是 1 到 125 的整数"}
         if self._client is None:
             return {"ok": False, "error": self.config_error or "币安合约未配置"}
-        symbol = self._market
+        market = str(symbol or self._market).strip().upper()
+        if not market:
+            return {"ok": False, "error": "缺少币安合约代码"}
         with self._leverage_lock:
             try:
-                position, _ = self._client.position_snapshot(symbol)
-                bridge_orders = self._bridge_orders(symbol)
+                position, account_lev = self._client.position_snapshot(market)
+                bridge_orders = self._bridge_orders(market)
                 entry_orders = [
                     row for row in bridge_orders
                     if _is_entry_clid(row.get("clientOrderId"))
                 ]
                 with self._lock:
+                    events = self._state.get("events", {})
+                    market_episode_ids = {
+                        str(event.get("episode_id") or "")
+                        for event in events.values()
+                        if isinstance(event, dict)
+                        and str(event.get("symbol") or "").upper() == market
+                    }
                     active_events = any(
                         isinstance(event, dict)
+                        and str(event.get("symbol") or "").upper() == market
                         and event.get("action") in {"entry", "open"}
                         and event.get("status") not in _TERMINAL
-                        for event in self._state.get("events", {}).values()
+                        for event in events.values()
                     )
                     open_episodes = any(
-                        isinstance(episode, dict)
-                        and episode.get("opened")
-                        and not episode.get("flat")
-                        for episode in self._state.get("episodes", {}).values()
+                        episode_id in market_episode_ids
+                        and isinstance(episode, dict)
+                        and episode.get("opened") and not episode.get("flat")
+                        for episode_id, episode in self._state.get("episodes", {}).items()
                     )
                 can_apply_now = (
                     position is None
@@ -1328,84 +1512,136 @@ class BinanceExecutionBridge:
                     and not open_episodes
                 )
                 if can_apply_now:
-                    actual = self._client.ensure_leverage(symbol, target)
-                    self._persist_config_updates({
-                        "leverage": target,
-                        "next_leverage": target,
-                    })
-                    self._sync_active_leverage_to_status(
-                        target, account_leverage=int(actual)
+                    actual = self._client.ensure_leverage(market, target)
+                    self._persist_symbol_config_updates(
+                        market, leverage=target, next_leverage=target
                     )
-                    _LOG.info("币安合约下次杠杆已立即切换为 %sx", target)
+                    self._sync_active_leverage_to_status(
+                        target, symbol=market, account_leverage=int(actual)
+                    )
+                    _LOG.info("币安合约 %s 杠杆已立即切换为 %sx", market, target)
                     return {
                         "ok": True,
                         "applied": True,
+                        "symbol": market,
                         "leverage": target,
                         "next_leverage": target,
                         "account_leverage": int(actual),
-                        "message": f"杠杆已切换为 {target}x，下次开仓生效",
+                        "message": f"{market} 杠杆已切换为 {target}x，下次开仓生效",
                     }
-                self._persist_config_updates({"next_leverage": target})
-                with self._lock:
-                    self._status.update({
-                        "leverage": int(self.config.get("leverage", 5)),
-                        "next_leverage": target,
-                        "leverage_sync_error": "",
-                    })
-                _LOG.info("币安合约下次杠杆已保存为 %sx，等待当前持仓/挂单结束", target)
+                settings = self._persist_symbol_config_updates(
+                    market, next_leverage=target
+                )
+                entry = self._update_symbol_status(
+                    market,
+                    leverage=settings["leverage"],
+                    next_leverage=target,
+                    leverage_sync_error="",
+                )
+                _LOG.info("币安合约 %s 下次杠杆已保存为 %sx，等待当前持仓/挂单结束", market, target)
                 return {
                     "ok": True,
                     "applied": False,
-                    "leverage": int(self.config.get("leverage", 5)),
+                    "symbol": market,
+                    "leverage": settings["leverage"],
                     "next_leverage": target,
-                    "account_leverage": self._status.get("account_leverage"),
+                    "account_leverage": (
+                        int(round(float(account_lev)))
+                        if account_lev is not None else entry.get("account_leverage")
+                    ),
                     "message": (
-                        f"已保存下次杠杆 {target}x；当前持仓或挂单结束后"
+                        f"已保存 {market} 下次杠杆 {target}x；当前持仓或挂单结束后"
                         "自动切换并应用到下一笔交易"
                     ),
                 }
             except Exception as exc:
                 return {"ok": False, "error": _safe_error(exc)}
 
+    def set_next_margin(self, margin: object, symbol: str | None = None) -> dict:
+        try:
+            target = Decimal(str(margin)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        except (InvalidOperation, TypeError, ValueError):
+            return {"ok": False, "error": "保证金必须是 1 到 10000 的数字"}
+        if not target.is_finite() or target < Decimal("1"):
+            return {"ok": False, "error": "保证金必须是 1 到 10000 的数字"}
+        if target > Decimal("10000"):
+            return {"ok": False, "error": "保证金必须是 1 到 10000 的数字"}
+        value = float(target)
+        market = str(symbol or self._market).strip().upper()
+        if not market:
+            return {"ok": False, "error": "缺少币安合约代码"}
+        settings = self._persist_symbol_config_updates(market, margin_usdt=value)
+        plan = self._margin_plan(market, account=None, allow_fetch=False)
+        self._update_symbol_status(
+            market,
+            symbol=market,
+            leverage=settings["leverage"],
+            next_leverage=settings["next_leverage"],
+            **self._margin_status_fields(plan, market),
+        )
+        return {
+            "ok": True,
+            "applied": True,
+            "symbol": market,
+            "margin_usdt": value,
+            "leverage": settings["leverage"],
+            "next_leverage": settings["next_leverage"],
+            "message": f"{market} 下次开仓保证金已设为 {value:.2f} USDT",
+        }
+
     def _maybe_promote_next_leverage(self, symbol: str, position: dict | None,
                                      entry_orders: list[dict]) -> int | None:
         with self._leverage_lock:
-            target = self._desired_next_leverage()
-            active = int(self.config.get("leverage", 5) or 5)
+            settings = self._symbol_settings(symbol)
+            target = settings["next_leverage"]
+            active = settings["leverage"]
             if target == active or position is not None or entry_orders:
                 return None
             with self._lock:
+                events = self._state.get("events", {})
+                market_episode_ids = {
+                    str(event.get("episode_id") or "")
+                    for event in events.values()
+                    if isinstance(event, dict)
+                    and str(event.get("symbol") or "").upper() == symbol
+                }
                 active_events = any(
                     isinstance(event, dict)
+                    and str(event.get("symbol") or "").upper() == symbol
                     and event.get("action") in {"entry", "open"}
                     and event.get("status") not in _TERMINAL
-                    for event in self._state.get("events", {}).values()
+                    for event in events.values()
                 )
                 open_episodes = any(
-                    isinstance(episode, dict)
+                    episode_id in market_episode_ids
+                    and isinstance(episode, dict)
                     and episode.get("opened")
                     and not episode.get("flat")
-                    for episode in self._state.get("episodes", {}).values()
+                    for episode_id, episode in self._state.get("episodes", {}).items()
                 )
             if active_events or open_episodes:
                 return None
             try:
                 actual = int(self._client.ensure_leverage(symbol, target))
-                self._persist_config_updates({
-                    "leverage": target,
-                    "next_leverage": target,
-                })
-                self._sync_active_leverage_to_status(target, account_leverage=actual)
+                self._persist_symbol_config_updates(
+                    symbol, leverage=target, next_leverage=target
+                )
+                self._sync_active_leverage_to_status(
+                    target, symbol=symbol, account_leverage=actual
+                )
                 self._last_leverage_promote_error = 0.0
-                _LOG.info("币安合约空仓，已自动切换下次杠杆为 %sx", target)
+                _LOG.info("币安合约 %s 空仓，已自动切换下次杠杆为 %sx", symbol, target)
                 return actual
             except Exception as exc:
                 now = time.monotonic()
                 if now - self._last_leverage_promote_error > 60:
                     _LOG.warning("币安合约自动切换下次杠杆失败：%s", _safe_error(exc))
                     self._last_leverage_promote_error = now
-                with self._lock:
-                    self._status["leverage_sync_error"] = _safe_error(exc)
+                self._update_symbol_status(
+                    symbol, leverage_sync_error=_safe_error(exc),
+                )
                 return None
 
     def _symbol_trading_income(self, symbol: str) -> Decimal | None:
@@ -1483,7 +1719,10 @@ class BinanceExecutionBridge:
             "updated_at": now,
         }
         with self._lock:
-            self._state["rollover"] = rollover_payload
+            rollovers = self._state.setdefault("rollovers", {})
+            rollovers[str(symbol or "").upper()] = rollover_payload
+            if str(symbol or "").upper() == self._market:
+                self._state["rollover"] = rollover_payload
             episodes = self._state.setdefault("episodes", {})
             current = dict(episodes.get(episode_id) or episode)
             current.update({
@@ -1509,8 +1748,16 @@ class BinanceExecutionBridge:
                                 exchange_flat: bool = False) -> None:
         with self._lock:
             candidates = []
+            market_episode_ids = {
+                str(event.get("episode_id") or "")
+                for event in self._state.get("events", {}).values()
+                if isinstance(event, dict)
+                and str(event.get("symbol") or "").upper() == str(symbol or "").upper()
+            }
             for episode_id, episode in self._state.get("episodes", {}).items():
                 if not isinstance(episode, dict) or episode.get("pnl_finalized"):
+                    continue
+                if episode_id not in market_episode_ids:
                     continue
                 if episode.get("flat") and episode.get("income_baseline_usdt") not in (None, ""):
                     candidates.append((float(episode.get("updated_at") or 0), episode_id))
@@ -1524,9 +1771,8 @@ class BinanceExecutionBridge:
 
     def _margin_plan(self, symbol: str, *, account: dict | None = None,
                      allow_fetch: bool = True) -> dict:
-        with self._lock:
-            rollover_state = dict(self._state.get("rollover") or {})
-        base = _decimal(self.config.get("margin_usdt"), "0")
+        rollover_state = self._rollover_state(symbol)
+        base = _decimal(self._symbol_settings(symbol).get("margin_usdt"), "0")
         if base <= 0:
             base = Decimal("0")
         rollover = max(
@@ -1571,8 +1817,8 @@ class BinanceExecutionBridge:
             "available_usdt": None if available is None else float(available),
         }
 
-    def _margin_status_fields(self, plan: dict) -> dict:
-        leverage = float(self.config.get("leverage", 1) or 1)
+    def _margin_status_fields(self, plan: dict, symbol: str | None = None) -> dict:
+        leverage = float(self._symbol_settings(symbol).get("leverage", 1) or 1)
         effective = float(plan.get("effective_margin_usdt") or 0)
         max_stop_pct = float(self.config.get("max_stop_pct") or 0)
         return {
@@ -1606,6 +1852,22 @@ class BinanceExecutionBridge:
             row for row in rows
             if str(row.get("asset") or "USDT").upper() == "USDT"
         ]
+        baseline = self._state.get("pnl_baseline")
+        if not isinstance(baseline, dict):
+            baseline = {}
+        try:
+            baseline_at_ms = int(baseline.get("reset_at_ms") or 0)
+        except (TypeError, ValueError):
+            baseline_at_ms = 0
+        try:
+            baseline_equity = Decimal(str(baseline.get("equity") or "0"))
+        except Exception:
+            baseline_equity = Decimal("0")
+        if baseline_at_ms > 0:
+            usdt_rows = [
+                row for row in usdt_rows
+                if int(row.get("time") or 0) >= baseline_at_ms
+            ]
         transfers = [row for row in usdt_rows if is_transfer(row)]
         trading_rows = [row for row in usdt_rows if not is_transfer(row)]
         net_deposits = sum((amount(row) for row in transfers), Decimal("0"))
@@ -1627,14 +1889,19 @@ class BinanceExecutionBridge:
         wallet = _decimal(account.get("usdt_wallet"), "0")
         available = _decimal(account.get("usdt_avail"), "0")
         unrealized = _decimal(account.get("upl"), "0")
-        if net_deposits != 0:
+        if baseline_at_ms > 0 and baseline_equity > 0:
+            cumulative = equity - baseline_equity - net_deposits
+        elif net_deposits != 0:
             cumulative = equity - net_deposits
         else:
             cumulative = trading_income + unrealized
-        return_pct = (
-            float(cumulative / net_deposits * Decimal("100"))
-            if net_deposits > 0 else None
-        )
+        if baseline_at_ms > 0 and baseline_equity > 0:
+            return_pct = float(cumulative / baseline_equity * Decimal("100"))
+        else:
+            return_pct = (
+                float(cumulative / net_deposits * Decimal("100"))
+                if net_deposits > 0 else None
+            )
         recent = []
         for row in reversed(usdt_rows[-12:]):
             recent.append({
@@ -1673,11 +1940,20 @@ class BinanceExecutionBridge:
             "stale": False,
             "cached": False,
             "note": (
-                "累计收益按币安实盘合约账户权益减净转入计算，"
+                "累计收益自最近一次重置起，按账户权益变化减去重置后净转入计算，"
                 "包含已实现盈亏、手续费、资金费和当前浮动盈亏。"
-                if self.config.get("live") else
-                "累计收益按币安模拟盘账户权益减净转入计算，"
-                "包含已实现盈亏、手续费、资金费和当前浮动盈亏。"
+                if baseline_at_ms > 0 else
+                (
+                    "累计收益按币安实盘合约账户权益减净转入计算，"
+                    "包含已实现盈亏、手续费、资金费和当前浮动盈亏。"
+                    if self.config.get("live") else
+                    "累计收益按币安模拟盘账户权益减净转入计算，"
+                    "包含已实现盈亏、手续费、资金费和当前浮动盈亏。"
+                )
+            ),
+            "pnl_baseline_at": baseline_at_ms or None,
+            "pnl_baseline_equity": (
+                float(baseline_equity) if baseline_at_ms > 0 and baseline_equity > 0 else None
             ),
         }
 
@@ -1722,19 +1998,27 @@ class BinanceExecutionBridge:
                 entry: float | None = None, kind: str = "",
                 sl: float | None = None, tp1: float | None = None,
                 tp2: float | None = None, half_closed: bool = False,
-                units: int | None = None) -> bool:
+                ai_tp: float | None = None,
+                units: int | None = None,
+                margin_usdt: float | None = None,
+                wait_only: bool = False,
+                ai_managed_exit: bool | None = None) -> bool:
         if action not in {"entry", "cancel_entry", "open", "add",
                           "half", "close", "protect"}:
             raise ValueError("不支持的币安合约同步动作")
-        if not self.enabled:
-            with self._lock:
-                self._status["order_error"] = self.config_error or "币安合约执行未启用"
-            return False
         market = str(symbol or self._market).strip().upper()
+        with self._lock:
+            self._tracked_markets.add(market)
+        if not self.enabled:
+            self._update_symbol_status(
+                market, order_error=self.config_error or "币安合约执行未启用",
+            )
+            return False
         if action == "protect":
             spec = (
                 f"{float(sl or 0):.10f}|{float(tp1 or 0):.10f}|"
-                f"{float(tp2 or 0):.10f}|{int(bool(half_closed))}"
+                f"{float(tp2 or 0):.10f}|{int(bool(half_closed))}|"
+                f"{int(bool(ai_managed_exit))}|{float(ai_tp or 0):.10f}"
             )
             digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:12]
             key = f"{episode_id}:protect:{digest}:{market}"
@@ -1776,8 +2060,13 @@ class BinanceExecutionBridge:
                 "sl": float(sl) if sl else None,
                 "tp1": float(tp1) if tp1 else None,
                 "tp2": float(tp2) if tp2 else None,
+                "ai_tp": float(ai_tp) if ai_tp is not None else None,
                 "half_closed": bool(half_closed),
                 "units": int(units) if units else None,
+                "margin_override_usdt": float(margin_usdt) if margin_usdt else None,
+                "wait_only": bool(wait_only),
+                "ai_managed_exit": (None if ai_managed_exit is None
+                                    else bool(ai_managed_exit)),
                 "clOrdId": self._clord_id(
                     key, prefix="bntE" if action == "entry" else "bnt"
                 ),
@@ -1790,6 +2079,23 @@ class BinanceExecutionBridge:
             self._queue.put(event)
         return True
 
+    def failed_entry(self, episode_id: str, symbol: str) -> dict | None:
+        """返回指定持仓局最近一次被本地风控拒绝的入场参数。"""
+        market = str(symbol or "").strip().upper()
+        with self._lock:
+            rows = [
+                dict(item)
+                for item in self._state.get("events", {}).values()
+                if isinstance(item, dict)
+                and item.get("action") == "entry"
+                and item.get("status") == "failed"
+                and item.get("episode_id") == episode_id
+                and str(item.get("symbol") or "").upper() == market
+            ]
+        if not rows:
+            return None
+        return max(rows, key=lambda item: float(item.get("created_at") or 0))
+
     @staticmethod
     def _clord_id(key: str, prefix: str = "bnt") -> str:
         return prefix + hashlib.sha256(key.encode("utf-8")).hexdigest()[:28]
@@ -1799,7 +2105,10 @@ class BinanceExecutionBridge:
         while True:
             now = time.monotonic()
             if now >= next_refresh:
-                self._refresh_status()
+                with self._lock:
+                    markets = sorted(self._tracked_markets)
+                for market in markets:
+                    self._refresh_status(market)
                 next_refresh = time.monotonic() + 3.0
             self._requeue_pending_fills()
             wait = max(0.05, min(1.0, next_refresh - time.monotonic()))
@@ -1826,14 +2135,37 @@ class BinanceExecutionBridge:
             self._persist_event(event)
             self._queue.put(event)
 
-    def _refresh_status(self) -> None:
+    def _refresh_status(self, symbol: str | None = None) -> None:
         if self._client is None:
             return
-        symbol = self._market
+        symbol = str(symbol or self._market).strip().upper()
         try:
             balance = self._client.account()
             position, leverage = self._client.position_snapshot(symbol)
             bridge_orders = self._client.bridge_orders(symbol)
+            if position is None:
+                stale_protection = [
+                    row for row in bridge_orders
+                    if str(row.get("clientOrderId") or "").startswith(
+                        ("bnts", "bnt1", "bnt2")
+                    )
+                ]
+                if stale_protection:
+                    try:
+                        canceled = self._client.cancel_bridge_orders(
+                            symbol, prefixes=("bnts", "bnt1", "bnt2"),
+                        )
+                        if canceled:
+                            _LOG.info(
+                                "币安合约 %s 已空仓，清理残留保护单 %s 笔",
+                                symbol, len(canceled),
+                            )
+                            bridge_orders = self._client.bridge_orders(symbol)
+                    except Exception as exc:
+                        _LOG.warning(
+                            "币安合约 %s 空仓残留保护单清理失败：%s",
+                            symbol, _safe_error(exc),
+                        )
             entry_orders = [
                 row for row in bridge_orders
                 if _is_entry_clid(row.get("clientOrderId"))
@@ -1848,13 +2180,23 @@ class BinanceExecutionBridge:
                 }
                 has_sl = "bnts" in prefixes
                 has_tp_full = "bnt2" in prefixes
-                if has_sl and has_tp_full:
+                ai_exit = self._symbol_ai_managed_exit(symbol)
+                if ai_exit:
+                    if has_sl and has_tp_full:
+                        protection_state = "active"
+                    elif has_sl:
+                        protection_state = "sl_only"
+                    else:
+                        protection_state = "missing"
+                    protection_ok = has_sl
+                elif has_sl and has_tp_full:
                     protection_state = "active"
                 elif has_sl:
                     protection_state = "sl_only"
                 else:
                     protection_state = "missing"
-                protection_ok = protection_state == "active"
+                if not ai_exit:
+                    protection_ok = protection_state == "active"
             if (position is not None and protection_state == "missing"
                     and not entry_orders):
                 self._maybe_recover_missing_protection(symbol, position)
@@ -1869,48 +2211,53 @@ class BinanceExecutionBridge:
                 leverage = promoted
             now = time.time()
             plan = self._margin_plan(symbol, account=balance, allow_fetch=False)
-            with self._lock:
-                self._status.update({
-                    "connected": True,
-                    "symbol": symbol,
-                    "account_equity": balance.get("total_eq"),
-                    "usdt_equity": balance.get("usdt_eq"),
-                    "usdt_available": balance.get("usdt_avail"),
-                    "position_side": position["side"] if position else "",
-                    "position_contracts": float(position["quantity"]) if position else 0.0,
-                    "position_avg_px": position["avg_px"] if position else None,
-                    "position_upl": position["upl"] if position else None,
-                    "liquidation_price": position.get("liquidation_price") if position else None,
-                    "margin_type": (
-                        position.get("margin_type")
-                        if position else getattr(self._client, "last_margin_type", None)
-                    ),
-                    "protection_state": protection_state,
-                    "protection_ok": protection_ok,
-                    "entry_orders": len(entry_orders),
-                    "entry_order_id": _order_ref(entry_orders[0]) if entry_orders else "",
-                    "entry_price": (
-                        float(entry_orders[0].get("price") or entry_orders[0].get("stopPrice"))
-                        if entry_orders and (
-                            entry_orders[0].get("price") is not None
-                            or entry_orders[0].get("stopPrice") is not None
-                        ) else None
-                    ),
-                    "bridge_open_orders": len(bridge_orders),
-                    "leverage": int(self.config.get("leverage", 5)),
-                    "next_leverage": self._desired_next_leverage(),
-                    "account_leverage": leverage,
-                    **self._margin_status_fields(plan),
-                    "last_refresh_ts": now,
-                    "refresh_error": "",
-                })
+            settings = self._symbol_settings(symbol)
+            self._update_symbol_status(
+                symbol,
+                connected=True,
+                symbol=symbol,
+                account_equity=balance.get("total_eq"),
+                usdt_equity=balance.get("usdt_eq"),
+                usdt_available=balance.get("usdt_avail"),
+                position_side=position["side"] if position else "",
+                position_contracts=float(position["quantity"]) if position else 0.0,
+                position_avg_px=position["avg_px"] if position else None,
+                position_upl=position["upl"] if position else None,
+                liquidation_price=(
+                    position.get("liquidation_price") if position else None
+                ),
+                margin_type=(
+                    position.get("margin_type")
+                    if position else getattr(self._client, "last_margin_type", None)
+                ),
+                protection_state=protection_state,
+                protection_ok=protection_ok,
+                entry_orders=len(entry_orders),
+                entry_order_id=_order_ref(entry_orders[0]) if entry_orders else "",
+                entry_price=(
+                    float(entry_orders[0].get("price") or entry_orders[0].get("stopPrice"))
+                    if entry_orders and (
+                        entry_orders[0].get("price") is not None
+                        or entry_orders[0].get("stopPrice") is not None
+                    ) else None
+                ),
+                bridge_open_orders=len(bridge_orders),
+                leverage=settings["leverage"],
+                next_leverage=settings["next_leverage"],
+                account_leverage=leverage,
+                **self._margin_status_fields(plan, symbol),
+                last_refresh_ts=now,
+                refresh_error="",
+            )
             self._last_refresh_log = 0.0
         except Exception as exc:
             text = _safe_error(exc)
-            with self._lock:
-                self._status["connected"] = False
-                self._status["refresh_error"] = text
-                self._status["last_refresh_ts"] = time.time()
+            self._update_symbol_status(
+                symbol,
+                connected=False,
+                refresh_error=text,
+                last_refresh_ts=time.time(),
+            )
             if self._last_refresh_log == 0.0 or time.monotonic() - self._last_refresh_log > 60:
                 _LOG.warning("币安合约状态刷新失败：%s", text)
                 self._last_refresh_log = time.monotonic()
@@ -1921,8 +2268,22 @@ class BinanceExecutionBridge:
             return False
         candidates = []
         with self._lock:
+            market = str(symbol or "").upper()
+            event_symbols = {
+                str(event.get("episode_id") or ""): str(
+                    event.get("symbol") or ""
+                ).upper()
+                for event in self._state.get("events", {}).values()
+                if isinstance(event, dict) and event.get("episode_id")
+            }
             for episode_id, episode in self._state.get("episodes", {}).items():
                 if not isinstance(episode, dict) or episode.get("flat"):
+                    continue
+                known_symbol = (
+                    str(episode.get("symbol") or "").upper()
+                    or event_symbols.get(episode_id, "")
+                )
+                if known_symbol and known_symbol != market:
                     continue
                 if str(episode.get("side") or "") != side:
                     continue
@@ -1953,7 +2314,9 @@ class BinanceExecutionBridge:
             "protect", episode_id, side=side, symbol=symbol,
             price=position.get("avg_px"), sl=spec["sl"],
             tp1=spec["tp1"], tp2=spec["tp2"],
+            ai_tp=spec.get("ai_tp") or 0.0,
             half_closed=bool(episode.get("half_closed")),
+            ai_managed_exit=bool(episode.get("ai_managed_exit")),
         )
         _LOG.warning("币安合约检测到持仓缺少保护单，已排队补挂 %s", episode_id)
         return True
@@ -1975,15 +2338,17 @@ class BinanceExecutionBridge:
                 if retryable and attempt < 3:
                     event["status"] = "retry"
                     self._persist_event(event)
-                    with self._lock:
-                        self._status["order_error"] = text
+                    self._update_symbol_status(
+                        str(event.get("symbol") or ""), order_error=text,
+                    )
                     time.sleep(1.5 * attempt)
                     continue
                 event["status"] = "failed"
                 event["finished_at"] = time.time()
                 self._persist_event(event)
-                with self._lock:
-                    self._status["order_error"] = text
+                self._update_symbol_status(
+                    str(event.get("symbol") or ""), order_error=text,
+                )
                 _LOG.warning(
                     "币安合约同步失败 %s %s：%s",
                     event.get("episode_id"), event.get("action"), text,
@@ -1996,10 +2361,12 @@ class BinanceExecutionBridge:
                 event["finished_at"] = 0
                 event["last_error"] = ""
                 self._persist_event(event)
-                with self._lock:
-                    self._status["order_error"] = ""
-                    self._status["last_order_action"] = event.get("action") or ""
-                    self._status["last_sync_ts"] = time.time()
+                self._update_symbol_status(
+                    str(event.get("symbol") or ""),
+                    order_error="",
+                    last_order_action=event.get("action") or "",
+                    last_sync_ts=time.time(),
+                )
                 _LOG.info(
                     "币安合约等待入场挂单成交 %s %s",
                     event.get("episode_id"), event.get("action"),
@@ -2009,11 +2376,13 @@ class BinanceExecutionBridge:
             event["result"] = result
             event["finished_at"] = time.time()
             self._persist_event(event)
-            with self._lock:
-                self._status["last_order_id"] = str(event.get("orderId") or "")
-                self._status["last_order_action"] = event.get("action") or ""
-                self._status["last_sync_ts"] = time.time()
-                self._status["order_error"] = ""
+            self._update_symbol_status(
+                str(event.get("symbol") or ""),
+                last_order_id=str(event.get("orderId") or ""),
+                last_order_action=event.get("action") or "",
+                last_sync_ts=time.time(),
+                order_error="",
+            )
             _LOG.info(
                 "币安合约同步完成 %s %s",
                 event.get("episode_id"), event.get("action"),
@@ -2063,7 +2432,7 @@ class BinanceExecutionBridge:
     def _event_spec(self, event: dict) -> dict[str, float]:
         episode = self._episode_state(str(event.get("episode_id") or ""))
         out = {}
-        for field in ("sl", "tp1", "tp2"):
+        for field in ("sl", "tp1", "tp2", "ai_tp"):
             value = event.get(field)
             if value is None:
                 value = episode.get(field)
@@ -2072,8 +2441,12 @@ class BinanceExecutionBridge:
             except (TypeError, ValueError):
                 number = 0.0
             out[field] = number
-        if not all(math.isfinite(value) and value > 0 for value in out.values()):
+        ai_exit = self._event_ai_managed_exit(event)
+        required = ("sl",) if ai_exit else ("sl", "tp1", "tp2")
+        if not all(math.isfinite(out[field]) and out[field] > 0 for field in required):
             raise BinanceBridgeError("币安合约保护单缺少完整的止损/止盈价格")
+        if out["ai_tp"] < 0 or not math.isfinite(out["ai_tp"]):
+            raise BinanceBridgeError("币安合约保护单的动态止盈价格无效")
         return out
 
     def _verify_stop_risk(self, entry: float, sl: float, *,
@@ -2095,6 +2468,18 @@ class BinanceExecutionBridge:
                 f"{int(self.config.get('leverage', 1))}x 风控上限 "
                 f"{limit * 100:.2f}%，拒绝下单"
             )
+
+    def _clamp_stop_risk(self, entry: float, sl: float, side: str) -> float:
+        """市价入场偏离计划价时，把止损收紧到风控上限内。"""
+        limit = float(self.config.get("max_stop_pct") or 0)
+        if limit <= 0 or entry <= 0:
+            return sl
+        max_distance = entry * limit
+        if side == "buy" and entry - sl > max_distance:
+            return entry - max_distance
+        if side == "sell" and sl - entry > max_distance:
+            return entry + max_distance
+        return sl
 
     def _next_protection_batch(self, event: dict) -> str:
         batch = str(event.get("protection_batch") or "")
@@ -2126,12 +2511,17 @@ class BinanceExecutionBridge:
             str(row.get("clientOrderId") or "")[:4]
             for row in self._bridge_orders(symbol)
         }
-        return "bnts" in prefixes and "bnt2" in prefixes
+        if "bnts" not in prefixes:
+            return False
+        if self._symbol_ai_managed_exit(symbol):
+            return True
+        return "bnt2" in prefixes
 
     def _verify_open_settings(self, position: dict,
                               event: dict | None = None) -> None:
         episode_id = str((event or {}).get("episode_id") or "")
-        target_leverage = int(self.config["leverage"])
+        symbol = str((event or {}).get("symbol") or self._market).strip().upper()
+        target_leverage = int(self._symbol_settings(symbol)["leverage"])
         if episode_id:
             episode = self._episode_state(episode_id)
             try:
@@ -2226,7 +2616,7 @@ class BinanceExecutionBridge:
                     raise
         if not order.get("orderId"):
             raise BinanceBridgeError("强平保护平仓单缺少 orderId")
-        self._client.await_order(
+        result = self._client.await_order(
             symbol, order_id=str(order["orderId"]), clid=clid, timeout=6.0
         )
         self._client.cancel_bridge_orders(symbol)
@@ -2234,6 +2624,7 @@ class BinanceExecutionBridge:
             str(event.get("episode_id") or ""), symbol,
             reason="emergency_close",
         )
+        return result
 
     def _verify_liquidation_safety(self, event: dict, position: dict,
                                    sl: float | None = None) -> None:
@@ -2296,21 +2687,52 @@ class BinanceExecutionBridge:
                     return found
             raise
 
+    def _episode_ai_managed_exit(self, episode_id: str) -> bool:
+        if not episode_id:
+            return False
+        return bool(self._episode_state(episode_id).get("ai_managed_exit"))
+
+    def _symbol_ai_managed_exit(self, symbol: str) -> bool:
+        episodes = self._state.get("episodes") or {}
+        target = str(symbol or "").upper()
+        for episode in episodes.values():
+            if not isinstance(episode, dict) or episode.get("flat"):
+                continue
+            ep_symbol = str(episode.get("symbol") or "").upper()
+            if ep_symbol and target and ep_symbol != target:
+                continue
+            if episode.get("ai_managed_exit"):
+                return True
+        return False
+
+    def _event_ai_managed_exit(self, event: dict | None) -> bool:
+        if event is not None and event.get("ai_managed_exit") is not None:
+            return bool(event.get("ai_managed_exit"))
+        return self._episode_ai_managed_exit(str((event or {}).get("episode_id") or ""))
+
     def _ensure_protection(self, event: dict, position: dict, *,
                            half_closed: bool) -> dict:
         symbol = event["symbol"]
         spec = self._event_spec(event)
+        ai_exit = self._event_ai_managed_exit(event)
         info = self._instrument(symbol)
         tick = info["tick_size"]
         step = info["step_size"]
         minimum = info["min_qty"]
         side = position["side"]
         avg_px = float(position["avg_px"])
-        sl, tp1, tp2 = spec["sl"], spec["tp1"], spec["tp2"]
-        if side == "buy":
-            valid = sl < avg_px < tp1 <= tp2
+        sl, tp1, tp2, ai_tp = spec["sl"], spec["tp1"], spec["tp2"], spec["ai_tp"]
+        if ai_exit:
+            valid = (sl < avg_px) if side == "buy" else (sl > avg_px)
+            if ai_tp > 0:
+                valid = valid and (
+                    ai_tp > avg_px if side == "buy" else ai_tp < avg_px
+                )
         else:
-            valid = sl > avg_px > tp1 >= tp2
+            if side == "buy":
+                valid = sl < avg_px < tp1 <= tp2
+            else:
+                valid = sl > avg_px > tp1 >= tp2
         if not valid:
             raise BinanceBridgeError(
                 f"止损/止盈方向与持仓不一致：side={side} avg={avg_px} sl={sl} tp1={tp1} tp2={tp2}"
@@ -2443,23 +2865,21 @@ class BinanceExecutionBridge:
             "sl", "bnts", "STOP_MARKET", _fmt_price(sl, tick),
             close_position=True,
         )
-        same_tp = Decimal(str(tp1)) == Decimal(str(tp2))
-        tp2_price = tp1 if same_tp else tp2
-        tp2_price_text = _fmt_price(tp2_price, tick)
-        tp2_order = ensure_one(
-            "tp", "bnt2", "TAKE_PROFIT_MARKET", tp2_price_text,
-            close_position=True,
-        )
-        tp1_order = None
-        if not half_closed and not same_tp:
-            half_qty = _floor_step(position["quantity"] * Decimal("0.5"), step)
-            if half_qty >= minimum:
-                tp1_qty_text = _fmt_qty(half_qty, step)
-                tp1_order = ensure_one(
-                    "tp", "bnt1", "TAKE_PROFIT_MARKET", _fmt_price(tp1, tick),
-                    close_position=False, qty_text=tp1_qty_text,
-                    quantity_arg=tp1_qty_text, reduce_only=not hedge,
+        tp2_order = None
+        if ai_exit:
+            if ai_tp > 0:
+                tp2_order = ensure_one(
+                    "tp", "bnt2", "TAKE_PROFIT_MARKET",
+                    _fmt_price(ai_tp, tick), close_position=True,
                 )
+        else:
+            # 兼容旧模式：TP1 命中即全平，只保留一张覆盖全仓的止盈保护单。
+            tp2_price_text = _fmt_price(tp1, tick)
+            tp2_order = ensure_one(
+                "tp", "bnt2", "TAKE_PROFIT_MARKET", tp2_price_text,
+                close_position=True,
+            )
+        tp1_order = None
         protection = {
             "batch": batch,
             "sl_order_id": _order_ref(sl_order),
@@ -2467,8 +2887,9 @@ class BinanceExecutionBridge:
             "tp2_order_id": _order_ref(tp2_order),
             "sl": sl,
             "tp1": tp1,
-            "tp2": tp2,
-            "half_closed": bool(half_closed),
+            "tp2": tp1,
+            "ai_tp": ai_tp,
+            "half_closed": False,
         }
         keep_ids = {
             protection["sl_order_id"],
@@ -2480,23 +2901,31 @@ class BinanceExecutionBridge:
             keep_order_ids=keep_ids,
             prefixes=("bnts", "bnt1", "bnt2"),
         )
-        with self._lock:
-            self._status.update({
-                "sl_order_id": protection["sl_order_id"],
-                "tp1_order_id": protection["tp1_order_id"],
-                "tp2_order_id": protection["tp2_order_id"],
-                "protection_state": "active" if (tp1_order or tp2_order) else "sl_only",
-                "protection_ok": bool(sl_order and (tp1_order or tp2_order)),
-            })
+        self._update_symbol_status(
+            symbol,
+            sl_order_id=protection["sl_order_id"],
+            tp1_order_id=protection["tp1_order_id"],
+            tp2_order_id=protection["tp2_order_id"],
+            protection_state=(
+                ("active" if tp2_order else "sl_only")
+                if ai_exit
+                else ("active" if (tp1_order or tp2_order) else "sl_only")
+            ),
+            protection_ok=(bool(sl_order) if ai_exit
+                           else bool(sl_order and (tp1_order or tp2_order))),
+        )
         episode_id = str(event.get("episode_id") or "")
         episode = self._episode_state(episode_id)
         episode_fields = {
             "opened": True,
+            "symbol": symbol,
             "side": position["side"],
             "sl": sl,
             "tp1": tp1,
-            "tp2": tp2,
-            "half_closed": bool(half_closed),
+            "tp2": tp1,
+            "ai_tp": ai_tp,
+            "half_closed": False,
+            "ai_managed_exit": ai_exit,
             "protection": protection,
         }
         if not half_closed and not episode.get("open_quantity"):
@@ -2516,17 +2945,40 @@ class BinanceExecutionBridge:
         margin = Decimal(str(plan.get("effective_margin_usdt") or 0))
         if margin <= 0:
             raise BinanceBridgeError("可用余额不足以覆盖手续费预留和单笔保证金")
-        target_notional = margin * Decimal(str(self.config["leverage"]))
-        raw = target_notional / Decimal(str(price))
+        leverage = self._symbol_settings(symbol)["leverage"]
+        target_notional = margin * Decimal(str(leverage))
+        order_price = Decimal(str(price))
+        raw = target_notional / order_price
         quantity = _floor_step(raw, step)
-        if quantity <= 0 or quantity < minimum:
+
+        # 数量向下取整可能把 21 USDT 的目标压到交易所最小名义价值以下。
+        # 此时向上补到同时满足最小数量和最小名义价值的最小步长，不取消信号。
+        required_quantity = max(
+            _ceil_step(minimum, step),
+            _ceil_step(min_notional / order_price, step),
+        )
+        if quantity <= 0 and required_quantity <= 0:
             raise BinanceBridgeError(
-                f"目标名义价值 {target_notional} USDT 计算出的数量 {quantity} 小于最小下单量 {minimum}"
+                f"目标名义价值 {target_notional} USDT 无法生成有效下单数量"
             )
-        if quantity * Decimal(str(price)) < min_notional:
+        quantity = max(quantity, required_quantity)
+        info_max = info.get("max_qty")
+        if info_max is not None and quantity > info_max:
             raise BinanceBridgeError(
-                f"目标订单名义价值低于币安最小名义价值 {min_notional} USDT"
+                f"满足最小名义价值 {min_notional} USDT 所需数量 {quantity} 超过最大下单量 {info_max}"
             )
+
+        actual_notional = quantity * order_price
+        available = plan.get("available_usdt")
+        if available is not None:
+            reserve = _decimal(plan.get("margin_fee_reserve_usdt"), "0")
+            usable = max(Decimal("0"), _decimal(available, "0") - reserve)
+            required_margin = actual_notional / Decimal(str(leverage))
+            if required_margin > usable:
+                raise BinanceBridgeError(
+                    f"按最小名义价值取整后需保证金 {required_margin:.2f} USDT，"
+                    f"超过可用余额扣除手续费预留后的 {usable:.2f} USDT"
+                )
         return quantity, target_notional
 
     def _submit_and_wait(self, event: dict, *, side: str, quantity: str,
@@ -2566,10 +3018,11 @@ class BinanceExecutionBridge:
         kind = str(event.get("kind") or "").lower()
         if side not in {"buy", "sell"}:
             raise BinanceBridgeError("入场挂单方向无效")
-        if kind not in {"limit", "stop"}:
+        if kind not in {"limit", "stop", "market"}:
             raise BinanceBridgeError("入场挂单类型无效")
         try:
-            entry = float(event.get("entry") or 0)
+            raw_entry = event.get("signal_price") if kind == "market" else event.get("entry")
+            entry = float(raw_entry or 0)
         except (TypeError, ValueError):
             entry = 0.0
         if not math.isfinite(entry) or entry <= 0:
@@ -2578,6 +3031,12 @@ class BinanceExecutionBridge:
         episode_id = str(event.get("episode_id") or "")
         episode = self._episode_state(episode_id)
         self._ensure_episode_income_baseline(episode_id, symbol)
+        if episode.get("flat"):
+            self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
+            return {
+                "status": "already_flat",
+                "note": "该局在币安合约已结束，未重复提交入场挂单",
+            }
         bridge_units = int(episode.get("bridge_units") or 0)
         clid = event["clOrdId"]
         existing = self._client.get_order(symbol, clid=clid)
@@ -2617,28 +3076,67 @@ class BinanceExecutionBridge:
             is_add = True
         else:
             requested_units = 1
+        if kind == "stop" and not event.get("wait_only"):
+            try:
+                live_px = float(self._client.price(symbol) or 0)
+            except Exception:
+                live_px = 0.0
+            if live_px > 0 and (
+                (side == "buy" and live_px >= entry)
+                or (side == "sell" and live_px <= entry)
+            ):
+                kind = "market"
+                entry = live_px
+                event["kind"] = kind
+                event["entry"] = entry
+                event["market_fallback_reason"] = "突破价已到，转为立即市价入场"
+        clamped_sl = self._clamp_stop_risk(entry, spec["sl"], side)
+        if abs(clamped_sl - spec["sl"]) > 1e-12:
+            spec["sl"] = clamped_sl
+            event["sl"] = clamped_sl
+            event["stop_risk_clamped_reason"] = "市价入场价变化，止损已收紧至风控上限内"
         self._verify_stop_risk(
             entry, spec["sl"],
             context="同向加仓挂单" if is_add else "入场挂单",
         )
         if is_add:
             target_leverage = self._episode_leverage(
-                episode_id, position=position
+                episode_id, position=position, symbol=symbol
             )
         else:
-            target_leverage = self._desired_next_leverage()
+            target_leverage = self._desired_next_leverage(symbol)
         self._client.set_cross_margin(symbol)
         actual_leverage = self._client.ensure_leverage(symbol, target_leverage)
         if (not is_add
-                and int(self.config.get("leverage", 0)) != target_leverage):
-            self._persist_config_updates({
-                "leverage": target_leverage,
-                "next_leverage": target_leverage,
-            })
+                and self._symbol_settings(symbol)["leverage"] != target_leverage):
+            self._persist_symbol_config_updates(
+                symbol, leverage=target_leverage, next_leverage=target_leverage
+            )
             self._sync_active_leverage_to_status(
-                target_leverage, account_leverage=int(actual_leverage)
+                target_leverage, symbol=symbol,
+                account_leverage=int(actual_leverage),
             )
         plan = self._margin_plan(symbol)
+        fixed_margin = event.get("margin_override_usdt")
+        if fixed_margin:
+            try:
+                fixed = _decimal(fixed_margin, "0")
+                available = _decimal(plan.get("available_usdt"), "0")
+                reserve = _decimal(plan.get("margin_fee_reserve_usdt"), "0")
+                effective = max(Decimal("0"), fixed)
+                capped = False
+                if plan.get("available_usdt") is not None:
+                    usable = max(Decimal("0"), available - reserve)
+                    if usable < effective:
+                        effective = usable
+                        capped = True
+                effective = effective.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+                plan = dict(plan)
+                plan["planned_margin_usdt"] = float(fixed)
+                plan["effective_margin_usdt"] = float(effective)
+                plan["margin_capped_by_available"] = capped
+            except Exception:
+                pass
         info = self._instrument(symbol)
         tick = info["tick_size"]
         quantity, target_notional = self._target_quantity(symbol, entry, plan=plan)
@@ -2649,10 +3147,48 @@ class BinanceExecutionBridge:
         position_side = (
             ("LONG" if side == "buy" else "SHORT") if hedge else None
         )
-        order = self._client.place_entry_order(
-            symbol, side, size, price_text, kind, clid,
-            position_side=position_side,
-        )
+        try:
+            if kind == "market":
+                order = self._client.place_market_order(
+                    symbol, side, size, clid,
+                    reduce_only=False, position_side=position_side,
+                )
+            else:
+                order = self._client.place_entry_order(
+                    symbol, side, size, price_text, kind, clid,
+                    position_side=position_side,
+                )
+        except BinanceApiError as exc:
+            if kind != "stop" or str(exc.code) != "-2021":
+                raise
+            if event.get("wait_only"):
+                raise BinanceBridgeError(
+                    "复投挂单价在提交前已被行情越过；不会转为市价，等待下一次 AI 判断"
+                ) from exc
+            live_px = float(self._client.price(symbol) or 0)
+            if live_px <= 0:
+                raise
+            kind = "market"
+            entry = live_px
+            clamped_sl = self._clamp_stop_risk(entry, spec["sl"], side)
+            if abs(clamped_sl - spec["sl"]) > 1e-12:
+                spec["sl"] = clamped_sl
+                event["sl"] = clamped_sl
+                event["stop_risk_clamped_reason"] = "市价兜底价变化，止损已收紧至风控上限内"
+            self._verify_stop_risk(
+                entry, spec["sl"],
+                context="同向加仓挂单" if is_add else "入场挂单",
+            )
+            quantity, target_notional = self._target_quantity(symbol, entry, plan=plan)
+            size = _fmt_qty(quantity, info["step_size"])
+            price_text = _fmt_price(entry, tick)
+            event["kind"] = kind
+            event["entry"] = entry
+            event["market_fallback_reason"] = "币安 -2021：突破价已触发，改为立即市价入场"
+            order = self._client.place_market_order(
+                symbol, side, size, clid,
+                reduce_only=False, position_side=position_side,
+            )
         order_id = str(_order_ref(order) or "")
         event["orderId"] = order_id
         event["order_side"] = side
@@ -2664,11 +3200,13 @@ class BinanceExecutionBridge:
         self._persist_event(event)
         self._set_episode_state(
             episode_id,
+            symbol=symbol,
             side=side,
             leverage=target_leverage,
             sl=spec["sl"],
             tp1=spec["tp1"],
             tp2=spec["tp2"],
+            ai_managed_exit=bool(event.get("ai_managed_exit")),
             entry_order_id=order_id,
             entry_order_clid=clid,
             entry_order_price=float(price_text),
@@ -2775,7 +3313,15 @@ class BinanceExecutionBridge:
             }
         if position is not None and (
                 not expected_side or position["side"] == expected_side):
-            self._emergency_close(event, position)
+            closed_order = self._emergency_close(event, position)
+            avg_px = None
+            if isinstance(closed_order, dict):
+                try:
+                    parsed = float(closed_order.get("avgPrice") or 0)
+                    if math.isfinite(parsed) and parsed > 0:
+                        avg_px = parsed
+                except (TypeError, ValueError):
+                    pass
             self._set_episode_state(
                 episode_id,
                 opened=True,
@@ -2786,6 +3332,7 @@ class BinanceExecutionBridge:
             return {
                 "status": "closed_filled_entry",
                 "canceled": canceled,
+                "avg_px": avg_px,
                 "note": "取消信号前入场挂单已成交，已同步市价平仓",
             }
         self._set_episode_state(
@@ -2815,7 +3362,7 @@ class BinanceExecutionBridge:
                 if not episode.get("leverage"):
                     self._set_episode_state(
                         episode_id,
-                        leverage=int(self.config.get("leverage", 5) or 5),
+                        leverage=self._symbol_settings(symbol)["leverage"],
                     )
                 self._verify_liquidation_safety(event, position, spec["sl"])
                 protection = self._protect_open_or_close(
@@ -2856,16 +3403,16 @@ class BinanceExecutionBridge:
                 "note": "币安入场挂单尚未成交，等待成交后自动补挂止损/止盈",
             }
         self._client.cancel_bridge_orders(symbol, prefixes=("bntE",))
-        target_leverage = self._desired_next_leverage()
+        target_leverage = self._desired_next_leverage(symbol)
         self._client.set_cross_margin(symbol)
         actual_leverage = self._client.ensure_leverage(symbol, target_leverage)
-        if int(self.config.get("leverage", 0)) != target_leverage:
-            self._persist_config_updates({
-                "leverage": target_leverage,
-                "next_leverage": target_leverage,
-            })
+        if self._symbol_settings(symbol)["leverage"] != target_leverage:
+            self._persist_symbol_config_updates(
+                symbol, leverage=target_leverage, next_leverage=target_leverage
+            )
             self._sync_active_leverage_to_status(
-                target_leverage, account_leverage=int(actual_leverage)
+                target_leverage, symbol=symbol,
+                account_leverage=int(actual_leverage),
             )
         price = self._client.price(symbol)
         self._verify_stop_risk(price, spec["sl"], context="开仓")
@@ -2889,12 +3436,14 @@ class BinanceExecutionBridge:
         self._set_episode_state(
             episode_id,
             opened=True,
+            symbol=symbol,
             open_quantity=str(filled["quantity"]),
             side=filled["side"],
             leverage=target_leverage,
             entry_price=filled["avg_px"],
             bridge_units=1,
             units=1,
+            ai_managed_exit=bool(event.get("ai_managed_exit")),
         )
         self._verify_liquidation_safety(event, filled, spec["sl"])
         protection = self._protect_open_or_close(
@@ -2967,7 +3516,7 @@ class BinanceExecutionBridge:
                 f"本地加仓方向 {expected_side} 与币安持仓方向 {position['side']} 不一致"
             )
         current_leverage = self._episode_leverage(
-            episode_id, position=position
+            episode_id, position=position, symbol=symbol
         )
         recorded_qty = _decimal(episode.get("open_quantity"), "0")
         before_qty = _decimal(position["quantity"], "0")
@@ -3345,16 +3894,12 @@ def check_connection(config_file: Path | None = None) -> dict:
         pending_orders = client.open_orders(symbol) + client.open_algo_orders(symbol)
         price = client.price(symbol)
         target_notional = Decimal(str(config["margin_usdt"])) * Decimal(str(config["leverage"]))
-        raw = target_notional / Decimal(str(price))
-        quantity = _floor_step(raw, instrument["step_size"])
-        if quantity < instrument["min_qty"]:
-            raise BinanceBridgeError(
-                f"目标数量 {quantity} 小于最小下单量 {instrument['min_qty']}"
-            )
-        if quantity * Decimal(str(price)) < instrument["min_notional"]:
-            raise BinanceBridgeError(
-                f"目标订单名义价值低于最小名义价值 {instrument['min_notional']} USDT"
-            )
+        order_price = Decimal(str(price))
+        quantity = max(
+            _floor_step(target_notional / order_price, instrument["step_size"]),
+            _ceil_step(instrument["min_qty"], instrument["step_size"]),
+            _ceil_step(instrument["min_notional"] / order_price, instrument["step_size"]),
+        )
         usdt_available = float(balance.get("usdt_avail") or 0)
         required_margin = float(config.get("margin_usdt") or 0)
         warnings = []

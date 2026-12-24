@@ -1,5 +1,5 @@
 /* Self-Evolving Trader · 实战看盘前端
-   轮询 /api/state（1s）和 /api/bars（2.5s），画 M15/H1、区间带、价位线、事件竖线。 */
+   轮询 /api/state（1s）和 /api/bars（1s），画 M15/H1、区间带、价位线、事件竖线。 */
 (() => {
   "use strict";
   const $ = id => document.getElementById(id);
@@ -325,13 +325,21 @@
     const lines = [];
     const p = s.position, o = s.pending;
     if (p) {
-      lines.push([p.entry, C.entry, "入场"], [p.sl, C.sl, "止损"], [p.tp1, C.tp, "TP1"]);
-      if (p.tp2 && p.tp2 !== p.tp1) lines.push([p.tp2, C.tp, "TP2"]);
+      lines.push([p.entry, C.entry, "入场"], [p.sl, C.sl, "止损"]);
+      if (!s.ai_managed_exit) lines.push([p.tp1, C.tp, "TP1"]);
+      if (p.fee_breakeven_price)
+        lines.push([p.fee_breakeven_price, C.accent, "含费保本"]);
+      if (s.ai_managed_exit && Number(p.ai_tp) > 0)
+        lines.push([Number(p.ai_tp), C.tp, "AI动态止盈"]);
+      if (!s.ai_managed_exit && p.tp2 && p.tp2 !== p.tp1) lines.push([p.tp2, C.tp, "TP2"]);
       if (o && o.side !== p.side && o.entry)
-        lines.push([o.entry, C.sl, o.kind === "stop" ? "反向平仓(突破)" : "反向平仓(限价)"]);
+        lines.push([o.entry, C.sl, o.kind === "stop" ? "反向平仓(突破)" : o.kind === "market" ? "反向平仓(市价)" : "反向平仓(限价)"]);
     } else if (o) {
-      lines.push([o.entry, C.entry, o.kind === "stop" ? "突破挂单" : "限价挂单"], [o.sl, C.sl, "止损"], [o.tp1, C.tp, "TP1"]);
-      if (o.tp2 && o.tp2 !== o.tp1) lines.push([o.tp2, C.tp, "TP2"]);
+      lines.push([o.entry, C.entry, o.kind === "stop" ? "突破挂单" : o.kind === "market" ? "市价复投" : "限价挂单"], [o.sl, C.sl, "止损"]);
+      if (!s.ai_managed_exit) {
+        lines.push([o.tp1, C.tp, "TP1"]);
+        if (o.tp2 && o.tp2 !== o.tp1) lines.push([o.tp2, C.tp, "TP2"]);
+      }
     }
     const sig = JSON.stringify(lines);
     if (sig === plSig) return;
@@ -929,8 +937,159 @@
     curPlan = s.plan && s.ai.phase !== "skipping" ? s.plan : null;
     setPriceLines(s);
     setEvents(s);
-    renderBinance(s.binance_execution); renderDecision(s); renderPosition(s); renderTimeline(s); renderSummary(s);
+    renderBinance(s.binance_execution); renderTrading(s.binance_execution);
+    renderDecision(s); renderPosition(s); renderTimeline(s); renderSummary(s);
     if (s.error && !s.connectivity_failed) toast(s.error);
+  }
+
+  function renderTrading(x) {
+    const host = $("tab-trading");
+    if (!host) return;
+    if (!S || !isBinanceSource(S.source) || !x || (!x.active && !x.configured)) {
+      host.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">TRADE · 交易资金</span></div><div class="muted small">仅币安数据源显示交易资金控制。</div></div>`;
+      return;
+    }
+    const live = x.live === true || x.mode === "live";
+    const title = live ? "BINANCE 实盘 · 交易资金" : "BINANCE TESTNET · 交易资金";
+    const activeLeverage = x.leverage ?? "—";
+    const nextLeverage = x.next_leverage ?? activeLeverage;
+    const accountLeverage = x.account_leverage ?? "—";
+    const activeMargin = Number(x.effective_margin_usdt ?? x.margin_usdt ?? 0);
+    const nextMargin = Number(x.base_margin_usdt ?? x.margin_usdt ?? 0);
+    const rollover = Number(x.rollover_profit_usdt || 0);
+    const plannedMargin = Number(x.planned_margin_usdt ?? (nextMargin + rollover));
+    const notional = Number(x.order_notional_usdt || 0);
+    const capped = x.margin_capped_by_available;
+    const available = x.usdt_available;
+    const equity = x.usdt_equity ?? x.account_equity;
+    const money = v => v == null ? "—" : Number(v).toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2}) + " USDT";
+    if ($("setBinanceMargin")) {
+      $("tradeActiveLev").textContent = `${activeLeverage}x`;
+      $("tradeNextLev").textContent = `${nextLeverage}x`;
+      $("tradeAccountLev").textContent = `${accountLeverage}x`;
+      $("tradeActiveMargin").textContent = money(activeMargin);
+      $("tradeNextMargin").textContent = money(nextMargin);
+      $("tradeRollover").textContent = money(rollover);
+      $("tradePlannedMargin").textContent = money(plannedMargin);
+      $("tradeNotional").textContent = money(notional);
+      $("tradeAvailable").textContent = money(available);
+      $("tradeEquity").textContent = money(equity);
+      if ($("tradeSymbol")) $("tradeSymbol").textContent = x.symbol || "—";
+      const input = $("setBinanceMargin");
+      if (document.activeElement !== input && input.value !== nextMargin.toFixed(2)) input.value = nextMargin.toFixed(2);
+      const levInput = $("setBinanceLev");
+      if (levInput && document.activeElement !== levInput && levInput.value !== String(nextLeverage)) levInput.value = nextLeverage;
+      return;
+    }
+    host.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">${title}</span>
+        <span class="muted small" id="tradeSymbol">${esc(x.symbol || "—")}</span></div>
+      <div class="kv"><div><span>当前杠杆</span><b id="tradeActiveLev">${esc(activeLeverage)}x</b></div>
+        <div><span>下次杠杆</span><b id="tradeNextLev">${esc(nextLeverage)}x</b></div>
+        <div><span>账户杠杆</span><b id="tradeAccountLev">${esc(accountLeverage)}x</b></div>
+        <div><span>本次有效保证金</span><b id="tradeActiveMargin">${esc(money(activeMargin))}</b></div>
+        <div><span>下次基础保证金</span><b id="tradeNextMargin">${esc(money(nextMargin))}</b></div>
+        <div><span>滚存利润</span><b id="tradeRollover">${esc(money(rollover))}</b></div>
+        <div><span>下次计划保证金</span><b id="tradePlannedMargin">${esc(money(plannedMargin))}</b></div>
+        <div><span>下单名义价值</span><b id="tradeNotional">${esc(money(notional))}</b></div>
+        <div><span>USDT 可用</span><b id="tradeAvailable">${esc(money(available))}</b></div>
+        <div><span>USDT 权益</span><b id="tradeEquity">${esc(money(equity))}</b></div></div>
+      <div class="set-hint">保证金在下次挂单时生效；实际保证金仍会扣除手续费预留并受可用余额约束${capped ? "，上次已被可用余额封顶" : ""}。名义价值 = 实际保证金 × 杠杆。</div>
+      <div class="settings-item">
+        <div class="set-row"><label for="setBinanceLev">下次杠杆倍数</label>
+          <div style="display:flex;align-items:center;gap:6px">
+            <input class="txt" id="setBinanceLev" type="number" min="1" max="125" step="1"
+                   value="${esc(nextLeverage)}" style="width:84px;text-align:center">
+            <span>x</span>
+            <button type="button" class="icon-btn" id="saveBinanceLev">保存</button>
+          </div></div>
+        <div class="set-hint">空仓且无挂单时保存后立即切换；有持仓或挂单时只保存为下次杠杆，等当前仓位结束后自动切换，不影响现有仓位。</div>
+        <div class="set-hint" id="binanceLevMsg" role="status"></div>
+      </div>
+      <div class="settings-item">
+        <div class="set-row"><label for="setBinanceMargin">下次持仓保证金</label>
+          <div style="display:flex;align-items:center;gap:6px">
+            <input class="txt" id="setBinanceMargin" type="number" min="1" max="10000" step="0.01"
+                   value="${esc(nextMargin.toFixed(2))}" style="width:110px;text-align:center">
+            <span>USDT</span>
+            <button type="button" class="icon-btn" id="saveBinanceMargin">保存</button>
+          </div></div>
+        <div class="set-hint" id="binanceMarginMsg" role="status"></div>
+      </div></div>`;
+    const input = $("setBinanceMargin"), msg = $("binanceMarginMsg"), button = $("saveBinanceMargin");
+    if (!input || !button) return;
+    if (document.activeElement !== input && input.value !== nextMargin.toFixed(2)) input.value = nextMargin.toFixed(2);
+    const saveMargin = async () => {
+      const margin = Number(input.value);
+      if (!Number.isFinite(margin) || margin < 1 || margin > 10000) {
+        toast("请输入 1 到 10000 的保证金");
+        input.focus();
+        return;
+      }
+      button.disabled = true;
+      msg.textContent = "保存中…";
+      try {
+        const response = await fetch("/api/binance-margin", {
+          method: "POST", headers: {"content-type": "application/json"},
+          body: JSON.stringify({
+            margin_usdt: margin,
+            symbol: (S && S.binance_execution && S.binance_execution.symbol) || x.symbol || "",
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok || !data.ok) throw new Error(data.error || "保存失败");
+        msg.textContent = data.message || "已保存";
+        toast(data.message || "已保存下次持仓保证金");
+        loadState();
+      } catch (err) {
+        msg.textContent = err.message || "保存失败";
+        toast(msg.textContent);
+      } finally {
+        const currentButton = $("saveBinanceMargin");
+        if (currentButton) currentButton.disabled = false;
+      }
+    };
+    button.onclick = saveMargin;
+    input.onkeydown = e => {
+      if (e.key === "Enter") { e.preventDefault(); saveMargin(); }
+    };
+    const levInput = $("setBinanceLev"), levMsg = $("binanceLevMsg"), levButton = $("saveBinanceLev");
+    if (levInput && levButton) {
+      const saveLeverage = async () => {
+        const leverage = Number(levInput.value);
+        if (!Number.isInteger(leverage) || leverage < 1 || leverage > 125) {
+          toast("请输入 1 到 125 的整数");
+          levInput.focus();
+          return;
+        }
+        levButton.disabled = true;
+        levMsg.textContent = "保存中…";
+        try {
+          const response = await fetch("/api/binance-leverage", {
+            method: "POST", headers: {"content-type": "application/json"},
+            body: JSON.stringify({
+              leverage,
+              symbol: (S && S.binance_execution && S.binance_execution.symbol) || x.symbol || "",
+            }),
+          });
+          const data = await response.json();
+          if (!response.ok || !data.ok) throw new Error(data.error || "保存失败");
+          levInput.value = data.next_leverage ?? leverage;
+          levMsg.textContent = data.message || "已保存";
+          toast(data.message || `已设置下次杠杆 ${leverage}x`);
+          loadState();
+        } catch (err) {
+          levMsg.textContent = err.message || "保存失败";
+          toast(levMsg.textContent);
+        } finally {
+          const currentButton = $("saveBinanceLev");
+          if (currentButton) currentButton.disabled = false;
+        }
+      };
+      levButton.onclick = saveLeverage;
+      levInput.onkeydown = e => {
+        if (e.key === "Enter") { e.preventDefault(); saveLeverage(); }
+      };
+    }
   }
 
   function setAi({ main, sub, cls = "", err }) {
@@ -1063,9 +1222,10 @@
         <div><span>结果</span><b>${esc(d.outcome || "浮盈平仓")}</b></div></div>`;
       else if (d.entry) h += `<div class="kv"><div><span>入场</span><b class="c-entry">${fx(d.entry)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(d.sl)}</b></div>
-        <div><span>TP1</span><b class="c-tp">${fx(d.tp1)}</b></div>
+        ${s.ai_managed_exit ? `<div><span>止盈方式</span><b>AI 越保本线后画动态止盈线</b></div>` :
+        `<div><span>TP1</span><b class="c-tp">${fx(d.tp1)}</b></div>
         <div><span>TP2</span><b class="c-tp">${fx(d.tp2)}</b></div>
-        <div><span>TP1 盈亏比</span><b>${rr(d)}</b></div></div>`;
+        <div><span>TP1 盈亏比</span><b>${rr(d)}</b></div>`}</div>`;
       if (d.reason) h += `<div class="reason">${esc(d.reason)}</div>`;
       h += `</div>`;
     }
@@ -1272,7 +1432,10 @@
     let h;
     if (p) {
       const R = p.float_R ?? 0;
-      const lo = Math.min(p.sl, p.tp2, p.entry), hi = Math.max(p.sl, p.tp2, p.entry);
+      const aiExit = !!s.ai_managed_exit;
+      const aiTp = aiExit && Number(p.ai_tp) > 0 ? Number(p.ai_tp) : null;
+      const hiRef = aiExit ? (aiTp || p.fee_breakeven_price || p.entry) : p.tp2;
+      const lo = Math.min(p.sl, hiRef, p.entry), hi = Math.max(p.sl, hiRef, p.entry);
       const pos = v => ((v - lo) / ((hi - lo) || 1) * 100).toFixed(1);
       const buy = p.side === "buy";
       h = `<div class="card"><div class="card-h"><span class="card-t">POSITION · 模拟持仓</span>
@@ -1283,26 +1446,29 @@
           <span class="bar-mark" style="left:${pos(s.price)}%"></span>
           <span class="bar-lbl" style="left:${pos(p.sl)}%;color:${C.sl}">SL</span>
           <span class="bar-lbl" style="left:${pos(p.entry)}%;color:${C.entry}">入场</span>
-          <span class="bar-lbl" style="left:${pos(p.tp1)}%;color:${C.tp}">TP1</span>
-          <span class="bar-lbl" style="left:${pos(p.tp2)}%;color:${C.tp}">TP2</span></div>
+          ${aiExit ? (p.fee_breakeven_price ? `<span class="bar-lbl" style="left:${pos(p.fee_breakeven_price)}%;color:${C.accent}">保本</span>` : "") + (aiTp ? `<span class="bar-lbl" style="left:${pos(aiTp)}%;color:${C.tp}">AI止盈</span>` : "") :
+          `<span class="bar-lbl" style="left:${pos(p.tp1)}%;color:${C.tp}">TP1</span>
+          <span class="bar-lbl" style="left:${pos(p.tp2)}%;color:${C.tp}">TP2</span>`}</div>
         <div class="kv"><div><span>入场</span><b class="c-entry">${fx(p.entry)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(p.sl)}</b></div>
-        <div><span>TP1</span><b class="c-tp">${fx(p.tp1)}</b></div>
-        <div><span>TP2</span><b class="c-tp">${fx(p.tp2)}</b></div>
+        ${aiExit ? (p.fee_breakeven_price ? `<div><span>含费保本线</span><b class="c-tp">${fx(p.fee_breakeven_price)}</b></div>` : "") + (aiTp ? `<div><span>AI 动态止盈线</span><b class="c-tp">${fx(aiTp)}</b></div><div><span>越线重画次数</span><b>${Number(p.ai_tp_cross_count || 0)}</b></div>` : "") :
+        `<div><span>TP1</span><b class="c-tp">${fx(p.tp1)}</b></div>
+        <div><span>TP2</span><b class="c-tp">${fx(p.tp2)}</b></div>`}
         <div><span>每 R 风险</span><b>${fx(p.risk)}</b></div>
         <div><span>合并批次</span><b>${Number(p.units || 1)} 批</b></div>
-        <div><span>半仓</span><b>${p.half_closed ? "TP1 已平一半" : "未平"}</b></div>
-        ${(o && o.side === p.side && o.entry) ? `<div><span>同向加仓挂单</span><b class="c-entry">${fx(o.entry)} (${o.kind === "stop" ? "突破" : "限价"})</b></div>` : ""}
-        ${(o && o.side !== p.side && o.entry) ? `<div><span>反向平仓</span><b class="c-sl">${fx(o.entry)} (${o.kind === "stop" ? "突破" : "限价"})</b></div>` : ""}</div>
-        <div class="muted small">止盈止损及反向平仓触价即实时结算（不等收盘）；TP1 平一半，剩半仓用原止损扛到 TP2。</div></div>`;
+        <div><span>止盈方式</span><b>${aiExit ? (aiTp ? "AI 动态止盈线（触价全平）" : "等待越过含费保本线后 AI 画线") : "TP1 整笔全平"}</b></div>
+        ${(o && o.side === p.side && o.entry) ? `<div><span>同向加仓挂单</span><b class="c-entry">${fx(o.entry)} (${o.kind === "stop" ? "突破" : o.kind === "market" ? "市价" : "限价"})</b></div>` : ""}
+        ${(o && o.side !== p.side && o.entry) ? `<div><span>反向平仓</span><b class="c-sl">${fx(o.entry)} (${o.kind === "stop" ? "突破" : o.kind === "market" ? "市价" : "限价"})</b></div>` : ""}</div>
+        <div class="muted small">${aiExit ? "价格越过含费保本线时，AI 根据当时行情画一条可执行的动态止盈线；回落到保本线下方会撤掉旧线，再次越线时结合上次越线行情重画。价格触及新线即全平。" : "止盈止损及反向平仓触价即实时结算（不等收盘）；TP1 命中整笔全平，随后由 AI 重新判断方向并以相同保证金挂新单，等待触发后再成交。"}</div></div>`;
     } else if (o) {
       const dist = s.price != null ? (o.entry - s.price) : null;
       h = `<div class="card"><div class="card-h"><span class="card-t">ORDER · 挂单中</span>
-        <span class="badge ${o.side === "buy" ? "b-buy" : "b-sell"}">${o.kind === "stop" ? "突破单" : "限价单"} · ${o.side === "buy" ? "多" : "空"}</span></div>
+        <span class="badge ${o.side === "buy" ? "b-buy" : "b-sell"}">${o.kind === "stop" ? "突破单" : o.kind === "market" ? "市价复投" : "限价单"} · ${o.side === "buy" ? "多" : "空"}</span></div>
         <div class="kv"><div><span>挂单价</span><b class="c-entry">${fx(o.entry)}</b></div>
         <div><span>距现价</span><b>${dist == null ? "—" : (dist >= 0 ? "+" : "") + dist.toFixed(2)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(o.sl)}</b></div>
-        <div><span>TP1 / TP2</span><b class="c-tp small">${fx(o.tp1)} / ${fx(o.tp2)}</b></div></div>
+        ${s.ai_managed_exit ? `<div><span>止盈方式</span><b>成交后越过保本线再画 AI 止盈线</b></div>` :
+        `<div><span>TP1 / TP2</span><b class="c-tp small">${fx(o.tp1)} / ${fx(o.tp2)}</b></div>`}</div>
         <div class="muted small">每根收盘 AI 可以撤单或改价。</div></div>`;
     } else {
       h = `<div class="card"><div class="empty">空仓 · 没有挂单</div></div>`;
@@ -1393,8 +1559,81 @@
     return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   };
   const pnlClass = v => Number(v) > 0 ? "pos" : Number(v) < 0 ? "neg" : "";
+  const signedMoney = v => {
+    if (v === null || v === undefined || !isFinite(Number(v))) return "—";
+    const n = Number(v);
+    return `${n > 0 ? "+" : n < 0 ? "-" : ""}¥${Math.abs(n).toLocaleString("en-US", {
+      minimumFractionDigits: 2, maximumFractionDigits: 2,
+    })}`;
+  };
+
+  function renderPaperPnl(d) {
+    const box = $("tab-pnl");
+    if (!box) return;
+    if (!d || d.ok === false) {
+      box.innerHTML = `<div class="card"><div class="card-h"><span class="card-t">模拟券商 · 国内期货模拟盘</span></div>
+        <div class="reason" style="color:#fb7185">${esc((d && d.error) || "暂时无法读取模拟券商收益")}</div>
+        <div class="set-row" style="justify-content:flex-end"><button class="icon-btn" id="refreshPnl">重试</button></div></div>`;
+      const btn = $("refreshPnl");
+      if (btn) btn.onclick = () => loadPnl(true);
+      return;
+    }
+    const total = Number(d.total_pnl || 0);
+    const pos = d.position;
+    const position = pos ? `
+      <div class="pnl-grid">
+        <div class="pnl-stat"><span>方向 / 批次</span><b>${pos.side === "buy" ? "做多" : "做空"} · ${pnlMoney(pos.units, 2)} 批</b></div>
+        <div class="pnl-stat"><span>合并入场 / 当前价</span><b>${pnlMoney(pos.entry, 2)} / ${pnlMoney(pos.price, 2)}</b></div>
+        <div class="pnl-stat"><span>剩余浮动盈亏</span><b class="${pnlClass(pos.unrealized_pnl)}">${signedMoney(pos.unrealized_pnl)}</b></div>
+        <div class="pnl-stat"><span>已锁定盈亏</span><b class="${pnlClass(pos.locked_pnl)}">${signedMoney(pos.locked_pnl)}</b></div>
+      </div>` : `<div class="empty">当前空仓，等待模拟券商成交。</div>`;
+    const rows = (d.recent_trades || []).map(row => `<tr>
+      <td>${pnlTime(row.time)}</td>
+      <td>${esc(row.symbol || "")} · ${esc(row.interval || "")}</td>
+      <td title="${esc(row.outcome || "")}">${esc((row.outcome || "已平仓").slice(0, 10))}</td>
+      <td class="num">${pnlSigned(row.result_R, 3)}R</td>
+      <td class="num ${pnlClass(row.pnl)}">${signedMoney(row.pnl)}</td></tr>`).join("")
+      || `<tr><td colspan="5" class="muted">暂无已结束的模拟交易</td></tr>`;
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-h"><span class="card-t">模拟券商 · 国内期货模拟盘</span>
+          <span class="muted small">CNY · 内部记账</span></div>
+        <div class="pnl-value ${pnlClass(total)}">${signedMoney(total)}<span class="pnl-unit">CNY</span></div>
+        <div class="pnl-sub">
+          <span class="badge ${total > 0 ? "b-buy" : total < 0 ? "b-sell" : "b-hold"}">累计收益率 ${pnlSigned(d.return_pct, 4)}%</span>
+          <span class="muted small">更新于 ${pnlTime(d.updated_at)}</span>
+          <button class="icon-btn pnl-refresh" id="refreshPnl">刷新</button>
+        </div>
+        <div class="pnl-grid">
+          <div class="pnl-stat"><span>账户权益</span><b>¥${pnlMoney(d.equity, 2)}</b></div>
+          <div class="pnl-stat"><span>初始资金</span><b>¥${pnlMoney(d.initial_capital, 2)}</b></div>
+          <div class="pnl-stat"><span>已实现盈亏</span><b class="${pnlClass(d.realized_pnl)}">${signedMoney(d.realized_pnl)}</b></div>
+          <div class="pnl-stat"><span>当前浮动盈亏</span><b class="${pnlClass(d.unrealized_pnl)}">${signedMoney(d.unrealized_pnl)}</b></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="card-t">模拟持仓</span>
+          <span class="muted small">${esc(d.position ? `${d.position.symbol} · ${d.position.interval}` : "")}</span></div>
+        ${position}
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="card-t">模拟券商成交记录</span>
+          <span class="muted small">${d.trade_count || 0} 笔 · ${d.wins || 0} 胜 ${d.losses || 0} 负 ${d.flats || 0} 平</span></div>
+        <table class="pnl-flow">
+          <thead><tr><th>时间</th><th>合约</th><th>结果</th><th class="num">R</th><th class="num">盈亏</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <div class="card"><div class="set-hint">${esc(d.note || "")}</div></div>`;
+    const btn = $("refreshPnl");
+    if (btn) btn.onclick = () => loadPnl(true);
+  }
 
   function renderPnl(d) {
+    if (d && d.kind === "paper_broker") {
+      renderPaperPnl(d);
+      return;
+    }
     const box = $("tab-pnl");
     if (!box) return;
     const live = d && (d.live === true || d.mode === "live");
@@ -1469,13 +1708,14 @@
     const box = $("tab-pnl");
     if (!box) return;
     const id = ++pnlRequestId;
-    const title = "BINANCE 合约 · 累计收益";
+    const paper = CFG.source === "cn_futures";
+    const title = paper ? "模拟券商 · 国内期货模拟盘" : "BINANCE 合约 · 累计收益";
     if (!box.dataset.loaded) {
       box.dataset.loaded = "1";
       box.innerHTML = `<div class="card"><div class="empty">正在读取币安合约累计收益…</div></div>`;
     }
     try {
-      const response = await fetch(`/api/binance-pnl${force ? "?force=1" : ""}`, { cache: "no-store" });
+      const response = await fetch(`/api/pnl${force ? "?force=1" : ""}`, { cache: "no-store" });
       if (!response.ok) throw new Error("收益接口请求失败");
       const data = await response.json();
       if (id !== pnlRequestId || !box.isConnected) return;
@@ -1661,21 +1901,6 @@
           <div class="set-hint">开启后，持仓期间出现同方向信号会再挂一笔 10 USDT 保证金的加仓单，成交后与原仓位按等额批次合并，并共享原止损止盈；关闭后新的同向加仓信号会被忽略，尚未成交的同向加仓挂单会撤销，原持仓的止损、止盈和反向平仓触发单不受影响。TP1 已平半仓后始终不再加仓。此开关对所有监控市场统一生效。</div>
         </div>
       </div>
-
-      ${isBinance && binanceExec ? `<div class="card">
-        <div class="card-h"><span class="card-t">BINANCE · 下次杠杆倍数</span>
-          <span class="muted small" id="binanceLevState">当前 ${esc(activeLeverage)}x · 账户 ${esc(accountLeverage)}x</span></div>
-        <div class="settings-item">
-          <div class="set-row"><label for="setBinanceLev">下次杠杆倍数</label>
-            <div style="display:flex;align-items:center;gap:6px">
-              <input class="txt" id="setBinanceLev" type="number" min="1" max="125" step="1"
-                     value="${esc(binanceLeverage)}" style="width:84px;text-align:center">
-              <span>x</span>
-              <button type="button" class="icon-btn" id="saveBinanceLev">保存</button>
-            </div></div>
-          <div class="set-hint">空仓且无挂单时保存后立即切换；有持仓或挂单时只保存为下次杠杆，等当前仓位结束后自动切换，不影响现有仓位。动态保证金规则不变，名义价值 = 有效保证金 × 杠杆倍数。</div>
-          <div class="set-hint" id="binanceLevMsg" role="status"></div>
-        </div></div>` : ""}
 
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上显示</span></div>
         <div class="set-row"><label>副图显示</label>
@@ -1977,7 +2202,7 @@
 
   loadState();
   setInterval(loadState, 1000);
-  setInterval(loadBars, 2500);
+  setInterval(loadBars, 1000);
   setInterval(loadHeat, 3000);
   setInterval(() => {
     if ($("tab-pnl") && $("tab-pnl").classList.contains("active")) loadPnl(false);

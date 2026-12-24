@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 import functools
+import json
 import math
 import pandas as pd
 from . import config as C
@@ -243,7 +244,7 @@ ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信
 市场周期只能是这五个之一：极速上涨、极速下跌、上涨通道、下跌通道、震荡区间。
 
 重要：上方阻力和下方支撑之间的距离，至少要有 {MIN_TP1_ATR} 个 ATR 宽。
-因为入场后 TP1 常放到区间对侧，区间太窄则 TP1 到不了最小盈利。
+区间太窄说明结构空间不足、交易难以覆盖成本并取得正期望。
 如果这段行情找不出这么宽的清晰结构，就不要硬画一个窄区间，直接判铁丝网、给 skip 跳过。
 
 如果这段行情没有清晰结构、不值得做（例如铁丝网 barbwire：价格贴着 20EMA 来回缠、全是小实体和十字星、上下边界几乎重叠），
@@ -299,8 +300,7 @@ ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信
 - place_stop：空仓时挂突破开仓单{STOP_ADD_HINT}。
 - place_limit：空仓时挂限价开仓单{LIMIT_ADD_HINT}。
 - cancel：撤掉当前挂单。
-- modify：仅持仓时可用，只能将尚未触发的止盈目标向盈利方向延伸。
-- close：仅持仓且进入尾段（第 {CLOSE_FROM} 轮起）时可用；当前 K 线按收盘价平仓、扣除估算成本后的预计净收益为正时，可立即平仓锁盈；其他时候不可用。
+{MANAGE_ACTIONS}
 
 开仓/加仓订单类型偏好（反向平仓触发单不受此限）：
 - 趋势周期（极速上涨、极速下跌、上涨通道、下跌通道）：尽量多用突破单（place_stop），等价格顺势突破信号棒高/低点或关键结构确认再成交；尽量少用限价单（place_limit），不要为了拿更好价格或照搬参考资料里的“回调/均线挂限价”而逆势接单，没有清晰突破信号宁可 hold。
@@ -312,42 +312,11 @@ CVD 背离自主判断参考（仅当下方 K 线提供 净量/cvd 时结合价�
 - 看跌顶背离：价格创阶段新高（含上影线）但对应 cvd 未同步创新高、反而回落或净量明显转负，往往说明上方买盘乏力、存在被动抛压吸收。此环境下慎追多或挂多；若当前已有未成交多单且动能转弱，应优先评估 cancel 撤单。
 - 极速单边强趋势中的短暂背离也可能继续被趋势碾压，请结合 20EMA、大周期方向与信号棒形态综合判断，并在 reason 里写清 CVD 是否有背离以及是否影响你的决策。
 
-注意：默认不能主动市价平仓。只有在第 {CLOSE_FROM} 轮起且持仓浮盈（按当前收盘价平仓、扣除估算成本后的预计净收益为正）时，才允许用 close 按当前收盘价立即平仓锁盈；若仍浮亏则不可 close，继续持有等价格恢复或到第 {MAX_BARS} 轮最终强制超时平仓。其他时候出场靠止盈(tp1/tp2)、止损、反向平仓触发单或超时。
-{ADD_RULE_TEXT}
-持仓期间若给出反向挂单（如持多单时下空单 place_stop/place_limit，或持空单时下多单），系统会自动将其转为当前持仓的反向平仓触发单：价格触及该挂单价即直接平仓结束本局，不会反手开新仓；也可以 cancel 撤掉该平仓挂单。
-成交后原止损永久锁定，不得通过 modify 移动、保本或追踪。即使历史案例做过，也不能照做。
-多单新目标必须高于该目标当前价，空单必须低于该目标当前价；TP1 不得比 TP2 更远。
-TP1 平半仓后只能延伸 TP2。没有更远且合理的结构目标就 hold，禁止拉近止盈。
+{EXIT_RULES}
 
-持仓管理纪律（严控反向平仓、延伸止盈与反复挂撤）：
-- 严控持仓反向平仓单（特别是反向限价单）：
-  1. 明确禁止用反向平仓单变相“拉近止盈”或“微利保本”。
-  2. 已平半仓（TP1 已落袋）且大周期 H1 趋势结构未反转时，默认 hold 扛原止损去博 TP2，容忍当前周期 M15 的正常两腿回调以及短时跌破/站上 M15 EMA20。
-  3. 禁止在反弹/回踩的第一道均线或小阻力/小支撑位（如 M15 EMA20）挂微利反向限价平仓单（价格重回均线顺势一侧往往是趋势恢复的起点，不是离场点）；真需要防守离场，必须等大周期 H1 结构真正破坏或关键波段高低点失守，并优先使用跌破/突破关键结构的反向突破单（place_stop），而非贴着现价的限价单。
-- 收紧 modify 延伸 TP2 的时机：
-  只有在价格顺势推进、接近原 TP2 且动能强劲时，才允许向下一个真实可达的结构位延伸 TP2；价格处于回调阶段或跌破/失守当前周期 M15 EMA20 期间，禁止盲目把 TP2 拉远（避免目标脱离结构而诱发后续恐慌提前平仓）。
-- 减少反复挂撤：
-  持仓时不要因为单根 K 线的小背离、小十字星或轻微停顿就匆忙挂平仓单，下一两根又推翻撤单；没有明确的趋势结构破坏信号时优先 hold。
+{MANAGEMENT_DISCIPLINE}
 
-开仓/加仓规则（仅 place_stop / place_limit，持仓后延伸止盈不重新调整盈亏比）：
-1. 必须给 entry、sl、tp1、tp2 四个价。tp1 可以等于 tp2。
-2. 买单：tp1>entry 且 sl<entry；卖单：tp1<entry 且 sl>entry。
-3. tp1 的盈亏比会被程序锁在 1.0 到 1.5 之间，你不用自己卡。
-{STOP_CAP_RULE}
-4. TP1 距入场至少要 {MIN_TP1_ATR} 个 ATR（别太近）；不够程序会打回让你重挑更远的 TP1。
-
-止损止盈怎么放（按 K 线结构，不要剥头皮）：
-- 止损放在"结构位"：信号棒的另一侧、最近的摆动高/低点之外、或关键支撑阻力之外，让价格有正常波动的空间。
-- 不要把止损贴着入场价放很小的止损（那是剥头皮）。止损离入场一般要有像样的空间，参考当前波动（ATR）：太小的止损很容易被正常波动扫掉。
-- tp1 放在下一个结构目标：前一个摆动高/低点、测量移动(measured move)目标、或区间对侧。让这一单能吃到一段像样的行情，而不是赚几个点就跑。
-  tp1 尽量往远挑，别贴着入场放近目标；在允许的盈亏比范围内优先选更远的结构位（盈亏比靠近上限而不是下限）。
-  tp1 距入场至少 {MIN_TP1_ATR} 个 ATR 是硬底线，但能放更远就放更远，拿更多点数。
-- tp2 放更远的结构目标，让趋势单能拿得更远。
-  特别是明确的趋势周期（上涨通道/下跌通道/极速上涨/极速下跌）：tp2 不要卡在入场附近一两个结构，
-  要放到趋势的下一个大目标（更远的摆动高低点、整数关口、通道对边、测量目标），让顺势单吃到一大段。
-  tp1 平一半落袋后，剩半仓靠的就是 tp2——tp2 定太近，趋势走出去的利润就拿不到。
-  只有震荡区间才把 tp2 收在区间对侧附近。
-- 总之：止损和止盈都按你对 K 线结构的判断来定价位，追求吃到结构性的一段行情，不要做只赚几跳的剥头皮单。
+{ENTRY_EXIT_RULES}
 
 每个决策都要写 reason（理由），说清你把止损止盈放在哪个结构位、为什么；
 也要说一下你为什么把支撑阻力(upper/lower)放在现在这两个价位。
@@ -360,14 +329,12 @@ upper 与 lower 的距离至少要 {MIN_TP1_ATR} 个 ATR（太窄的区间不会
 下面的资料和过去的例子都只是参考，不是规则。你可以不照做，按你自己对这段行情的判断来。
 在 reason 里写清楚：你参考了什么，或者为什么没参考。
 
-只输出一个 JSON，不要任何别的文字：
-{"action":"上面动作名之一","side":"buy或sell(下单才填)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"upper":当前阻力价,"lower":当前支撑价,"cycle":"当前你判断的周期","reason":"理由"}
-不下单的动作(hold/cancel/close)把 entry/sl/tp1/tp2 填 0，但 upper/lower 每根都要给真实价位。
-modify 时 entry 和 sl 必须填 0，只填要延伸的 tp1 或 tp2 的新价格，未改动的目标填 0。
+{OUTPUT_RULES}
 """
 
 
-def timeout_context_text(timeout_context: dict | None) -> str:
+def timeout_context_text(timeout_context: dict | None,
+                         ai_managed_exit: bool = False) -> str:
     if not timeout_context:
         return ""
     round_no = int(timeout_context.get("round_no") or 0)
@@ -375,10 +342,19 @@ def timeout_context_text(timeout_context: dict | None) -> str:
         return ""
     max_bars = int(timeout_context.get("max_bars") or C.MAX_BARS)
     close_from = int(timeout_context.get("close_from_bar") or C.TIMEOUT_CLOSE_FROM_BAR)
-    lines = [
-        f"【轮次与尾段锁盈】当前第 {round_no}/{max_bars} 轮；"
-        f"第 {close_from} 轮起进入尾段锁盈窗口，第 {max_bars} 轮仍未平仓将强制超时平仓。"
-    ]
+    ai_exit = bool(ai_managed_exit or timeout_context.get("ai_managed_exit"))
+    if ai_exit:
+        lines = [
+            f"【轮次与AI动态止盈】当前第 {round_no}/{max_bars} 轮；"
+            "本策略没有 TP1 硬止盈：价格越过含费保本线时会另行生成动态止盈线，"
+            "触及该线才平仓；回落后撤线，再次越线重画；"
+            f"第 {max_bars} 轮仍未平仓将强制超时平仓。"
+        ]
+    else:
+        lines = [
+            f"【轮次与尾段锁盈】当前第 {round_no}/{max_bars} 轮；"
+            f"第 {close_from} 轮起进入尾段锁盈窗口，第 {max_bars} 轮仍未平仓将强制超时平仓。"
+        ]
     if not timeout_context.get("has_position"):
         lines.append("当前无持仓，close 不可用。")
         return "\n".join(lines)
@@ -393,7 +369,19 @@ def timeout_context_text(timeout_context: dict | None) -> str:
         f"当前持仓浮动 {unrealized:+.3f}R，已落袋 {realized:+.3f}R；"
         f"若现在按收盘价平仓，预计本局净收益 {net_r:+.3f}R（已扣估算成本）。"
     )
-    if timeout_context.get("close_allowed"):
+    if ai_exit:
+        if net_r > 0:
+            lines.append(
+                "当前已越过含费保本线：动态止盈线由独立管理器负责生成和重画。"
+                "自动决策不能输出 close；继续按原规则管理挂单，或等待触线、止损、"
+                "反向平仓触发单和最终超时保护。"
+            )
+        else:
+            lines.append(
+                "当前还没过含费保本线，不会生成动态止盈线；"
+                "继续持有，或由原止损、反向平仓触发单、超时保护出场。"
+            )
+    elif timeout_context.get("close_allowed"):
         lines.append(
             "当前满足浮盈锁利条件：优先输出 {\"action\":\"close\"} 立即按当前收盘价"
             "平仓锁定利润，不要等到最终强制超时。"
@@ -412,34 +400,160 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
                         cards_text: str, min_tp1_pts: float = 0.0,
                         atr: float = 0.0, extra: str = "", *, include_flow: bool = True,
                         allow_add: bool = True,
-                        timeout_context: dict | None = None) -> tuple[str, str]:
+                        timeout_context: dict | None = None,
+                        ai_managed_exit: bool = False) -> tuple[str, str]:
     """每次把全部 seed 资料放进 system，让模型自己判周期。
     cycle 只用于选经验卡（卡仍按模型上一根报告的周期发）。"""
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
-    stop_add_hint = "；持仓且方向相同时挂同向突破加仓单" if allow_add else ""
-    limit_add_hint = "；持仓且方向相同时挂同向限价加仓单" if allow_add else ""
-    add_rule_text = (
-        "持仓期间若给出同方向 place_stop/place_limit，系统会在该入场价再挂一笔 10 USDT 保证金挂单；"
-        "成交后按等额批次合并到原仓位，并继续共享原仓位的止损与止盈目标。"
-        "只有你判断趋势延续结构明确、值得追加风险时才发同向加仓信号，不要每根无意义重复挂单。"
-        "TP1 已平半仓后不再接受同向加仓。"
-        if allow_add else
-        "当前“持仓期间同向加仓”已关闭：持仓期间不要发出同方向 place_stop/place_limit，"
-        "程序会直接忽略；需要离场防守时可发反向平仓触发单，或在原止损止盈下继续 hold/cancel/modify。"
-    )
-    stop_cap = C.MAX_STOP_PCT
-    if stop_cap and stop_cap > 0:
-        cap_txt = f"{stop_cap * 100:.2f}%"
-        stop_cap_rule = (
-            f"   高杠杆硬上限：止损距入场价绝对不得超过 {cap_txt}（按当前实盘杠杆风控，"
-            f"单笔保证金最大亏损约 10%）。如果结构止损需要超过 {cap_txt}，宁可 hold 不下单；"
-            f"程序会把超过 {cap_txt} 的止损直接收紧到上限，不要依赖它替你放宽风险。\n"
-            f"   若为满足 1.5 盈亏比需要把止损放宽到 {cap_txt} 之外，程序会保留更高盈亏比，"
-            f"不会突破该止损上限。"
+    ai_exit = bool(ai_managed_exit or (timeout_context or {}).get("ai_managed_exit"))
+    if ai_exit:
+        manage_actions = (
+            "- modify：兼容保留，可忽略（TP1 已不再是自动止盈目标）。\n"
+            "- close：自动决策中不可用。越过含费保本线后由独立止盈线管理器画线，"
+            "价格触线才自动平仓。"
+        )
+        exit_rules = (
+            "注意：本策略不设置 TP1 硬止盈，也不通过每根收盘 K 线的 close 指令平仓。\n"
+            "价格越过含费保本线时，独立管理器会立即调用你画一条动态止盈线；触及该线全平。\n"
+            "若价格回落到含费保本线下方，旧线会撤销；再次越线时结合上次越线行情重画。\n"
+            "你仍可按原规则输出反向挂单、同向加仓或 cancel；原止损、反向平仓触发单和最终超时保护继续有效。\n"
+            "持仓期间若给出反向挂单（如持多单时下空单 place_stop/place_limit，或持空单时下多单），"
+            "系统会自动将其转为当前持仓的反向平仓触发单：价格触及该挂单价即直接平仓结束本局，不会反手开新仓；"
+            "也可以 cancel 撤掉该平仓挂单。\n"
+            "成交后原止损永久锁定，不得通过 modify 移动、保本或追踪。即使历史案例做过，也不能照做。\n"
+            "tp1 / tp2 字段不再作为自动止盈目标；下单时可填 0，程序只保留为兼容参考，不会据此自动平仓。\n"
+            "{ADD_RULE_TEXT}"
+        )
+        management_discipline = (
+            "持仓管理纪律（AI 动态止盈线）：\n"
+            "- 自动决策禁止输出 close，不会按每根收盘 K 线主动平仓。\n"
+            "- 价格越过含费保本线后，独立管理器通过 AI 画线；触及该线、原止损、"
+            "反向平仓触发单或最终超时保护才会离场。\n"
+            "- 价格回落保本线下方时旧止盈线会自动撤销；再次越线会参考上一轮越线行情重画。\n"
+            "- 你仍可用反向挂单设置条件离场触发线，但不要频繁挂撤或试图用 close 代替止盈线。"
+        )
+        entry_exit_rules = (
+            "开仓/加仓规则（仅 place_stop / place_limit）：\n"
+            "1. 必须给 entry、sl；tp1 / tp2 填 0 即可（不再有硬 TP1，程序不需要止盈目标价）。\n"
+            "2. 买单：sl<entry；卖单：sl>entry。\n"
+            "3. 止损必须按 K 线结构放：信号棒另一侧、最近摆动高/低点之外、或关键支撑阻力之外，"
+            "给正常波动留出空间；不要贴着入场价做剥头皮。\n"
+            "{STOP_CAP_RULE}\n"
+            "4. 程序会把过近/过远的止损钳制到允许区间，但不会再用止盈目标价和盈亏比去反推你的止损。"
+        )
+        output_rules = (
+            "只输出一个 JSON，不要任何别的文字：\n"
+            "{\"action\":\"上面动作名之一\",\"side\":\"buy或sell(下单才填)\",\"entry\":数字,\"sl\":数字,"
+            "\"upper\":当前阻力价,\"lower\":当前支撑价,\"cycle\":\"当前你判断的周期\",\"reason\":\"理由\"}\n"
+            "（tp1 / tp2 字段可以不填或填 0；如果填了只作参考，不会自动平仓。）\n"
+            "不下单的动作(hold/cancel)把 entry/sl 填 0，但 upper/lower 每根都要给真实价位。"
+            "自动决策不要输出 close。"
         )
     else:
-        stop_cap_rule = "   止损距离没有统一硬上限；但仍应按结构位和波动设置，不要剥头皮。"
-    system = (DECIDE_SYSTEM.replace("H1", high).replace("M15", base)
+        manage_actions = (
+            "- modify：仅持仓时可用，只能将尚未触发的止盈目标向盈利方向延伸。\n"
+            f"- close：仅持仓且进入尾段（第 {C.TIMEOUT_CLOSE_FROM_BAR:g} 轮起）时可用；"
+            "当前 K 线按收盘价平仓、扣除估算成本后的预计净收益为正时，可立即平仓锁盈；其他时候不可用。"
+        )
+        exit_rules = (
+            f"注意：默认不能主动市价平仓。只有在第 {C.TIMEOUT_CLOSE_FROM_BAR:g} 轮起且持仓浮盈"
+            f"（按当前收盘价平仓、扣除估算成本后的预计净收益为正）时，才允许用 close 按当前收盘价立即平仓锁盈；"
+            f"若仍浮亏则不可 close，继续持有等价格恢复或到第 {C.MAX_BARS:g} 轮最终强制超时平仓。"
+            "其他时候出场靠止盈 TP1（一次全平）、止损、反向平仓触发单或超时。\n"
+            "{ADD_RULE_TEXT}\n"
+            "持仓期间若给出反向挂单（如持多单时下空单 place_stop/place_limit，或持空单时下多单），"
+            "系统会自动将其转为当前持仓的反向平仓触发单：价格触及该挂单价即直接平仓结束本局，不会反手开新仓；"
+            "也可以 cancel 撤掉该平仓挂单。\n"
+            "成交后原止损永久锁定，不得通过 modify 移动、保本或追踪。即使历史案例做过，也不能照做。\n"
+            "多单新目标必须高于原 TP1，空单必须低于原 TP1；TP1 命中后整笔全平，本局结束。\n"
+            "TP2 字段仅为兼容保留，程序会强制令 TP2 = TP1；不要再设计“TP1 平半仓、剩余仓位等 TP2”的计划。"
+        )
+        management_discipline = (
+            f"持仓管理纪律（严控反向平仓、延伸止盈与反复挂撤）：\n"
+            f"- 严控持仓反向平仓单（特别是反向限价单）：\n"
+            f"  1. 明确禁止用反向平仓单变相“拉近止盈”或“微利保本”。\n"
+            f"  2. TP1 尚未触发时，若大周期 {high} 趋势结构未反转，默认 hold 扛原止损等待 TP1，"
+            f"容忍当前周期 {base} 的正常两腿回调以及短时跌破/站上 {base} EMA20。\n"
+            f"  3. 禁止在反弹/回踩的第一道均线或小阻力/小支撑位（如 {base} EMA20）挂微利反向限价平仓单；"
+            f"真需要防守离场，必须等大周期 {high} 结构真正破坏或关键波段高低点失守，"
+            f"并优先使用跌破/突破关键结构的反向突破单（place_stop），而非贴着现价的限价单。\n"
+            f"- 收紧 modify 延伸 TP1 的时机：只有在价格顺势推进、接近原 TP1 且动能强劲时，"
+            f"才允许向下一个真实可达的结构位延伸 TP1。\n"
+            f"- 减少反复挂撤：没有明确的趋势结构破坏信号时优先 hold。"
+        )
+        entry_exit_rules = (
+            "开仓/加仓规则（仅 place_stop / place_limit，持仓后延伸止盈不重新调整盈亏比）：\n"
+            "1. 必须给 entry、sl、tp1；tp2 可以填 0 或与 tp1 相同，程序会强制 TP2 = TP1。\n"
+            "2. 买单：tp1>entry 且 sl<entry；卖单：tp1<entry 且 sl>entry。\n"
+            "3. tp1 的盈亏比会被程序锁在 1.0 到 1.5 之间，你不用自己卡。\n"
+            "{STOP_CAP_RULE}\n"
+            "4. TP1 距入场至少要 {MIN_TP1_ATR} 个 ATR（别太近）；不够程序会打回让你重挑更远的 TP1。\n\n"
+            "止损止盈怎么放（按 K 线结构，不要剥头皮）：\n"
+            "- 止损放在结构位：信号棒另一侧、最近摆动高/低点之外、或关键支撑阻力之外，让价格有正常波动空间。\n"
+            "- 不要把止损贴着入场价放很小的止损（那是剥头皮）。\n"
+            "- tp1 放在下一个结构目标：前一个摆动高/低点、测量移动目标、或区间对侧，"
+            "尽量往远挑；TP1 是唯一止盈目标，命中后整笔全平。"
+        )
+        output_rules = (
+            "只输出一个 JSON，不要任何别的文字：\n"
+            "{\"action\":\"上面动作名之一\",\"side\":\"buy或sell(下单才填)\",\"entry\":数字,\"sl\":数字,"
+            "\"tp1\":数字,\"tp2\":数字,\"upper\":当前阻力价,\"lower\":当前支撑价,"
+            "\"cycle\":\"当前你判断的周期\",\"reason\":\"理由\"}\n"
+            "不下单的动作(hold/cancel/close)把 entry/sl/tp1/tp2 填 0，但 upper/lower 每根都要给真实价位。\n"
+            "modify 时 entry 和 sl 必须填 0，只填要延伸的 tp1 新价格；tp2 填 0 即可，程序会自动同步为 tp1。"
+        )
+    stop_add_hint = "；持仓且方向相同时挂同向突破加仓单" if allow_add else ""
+    limit_add_hint = "；持仓且方向相同时挂同向限价加仓单" if allow_add else ""
+    if allow_add:
+        add_rule_text = (
+            "持仓期间若给出同方向 place_stop/place_limit，系统会在该入场价再挂一笔 10 USDT 保证金挂单；"
+            "成交后按等额批次合并到原仓位，并继续共享原仓位的止损"
+            + ("；止盈由越过含费保本线后另行生成的 AI 动态止盈线管理，没有 TP1 自动平仓。" if ai_exit
+               else "与止盈目标。TP1 命中会整笔全平并结束本局，不会留下半仓继续加仓。")
+            + "只有你判断趋势延续结构明确、值得追加风险时才发同向加仓信号，不要每根无意义重复挂单。"
+        )
+    else:
+        add_rule_text = (
+            "当前“持仓期间同向加仓”已关闭：持仓期间不要发出同方向 place_stop/place_limit，"
+            "程序会直接忽略；需要离场防守时可发反向平仓触发单，或继续 hold/cancel。"
+        )
+    stop_cap = C.MAX_STOP_PCT
+    stop_floor_pts = (
+        f"{C.MIN_STOP_ATR * atr:.2f} 点（{C.MIN_STOP_ATR:g} 个 ATR）"
+        if atr and atr > 0 else f"{C.MIN_STOP_ATR:g} 个 ATR"
+    )
+    stop_floor_rule = (
+        f"   止损硬下限：止损距入场不得小于 max({stop_floor_pts}，"
+        f"入场价的 {C.MIN_STOP_PCT * 100:.2f}%)。程序会把过近的止损自动拓宽，"
+        f"不要按剥头皮方式贴着入场价设置。"
+    )
+    if stop_cap and stop_cap > 0:
+        cap_txt = f"{stop_cap * 100:.2f}%"
+        rr_note = (
+            "   止损被钳制在硬区间后，不会再按止盈目标价反推止损。"
+            if ai_exit else
+            "   止损被钳制在硬区间后，若盈亏比因此高于 1.5，程序会保留更高盈亏比，"
+            "不会突破止损上限。"
+        )
+        stop_cap_rule = (
+            f"   止损硬上限：止损距入场价绝对不得超过 {cap_txt}。"
+            f"如果结构止损需要超过 {cap_txt}，宁可 hold 不下单；"
+            f"程序会把超过 {cap_txt} 的止损直接收紧到上限。\n"
+            f"{stop_floor_rule}\n"
+            + rr_note
+        )
+    else:
+        stop_cap_rule = (
+            "   止损距离没有统一硬上限；但仍应按结构位和波动设置，不要剥头皮。\n"
+            + stop_floor_rule
+        )
+    system = (DECIDE_SYSTEM
+              .replace("{MANAGE_ACTIONS}", manage_actions)
+              .replace("{EXIT_RULES}", exit_rules)
+              .replace("{MANAGEMENT_DISCIPLINE}", management_discipline)
+              .replace("{ENTRY_EXIT_RULES}", entry_exit_rules)
+              .replace("{OUTPUT_RULES}", output_rules)
+              .replace("H1", high).replace("M15", base)
               .replace("{MIN_TP1_ATR}", f"{C.MIN_TP1_ATR:g}")
               .replace("{CLOSE_FROM}", f"{C.TIMEOUT_CLOSE_FROM_BAR:g}")
               .replace("{MAX_BARS}", f"{C.MAX_BARS:g}")
@@ -460,7 +574,7 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     if h1:
         parts.append(f"【大周期 {high}（已收盘，定大方向；0=最新已收盘的K线）】\n" + h1)
     parts.append("【当前持仓/挂单状态】\n" + state_text)
-    timeout_text = timeout_context_text(timeout_context)
+    timeout_text = timeout_context_text(timeout_context, ai_managed_exit=ai_exit)
     if timeout_text:
         parts.append(timeout_text)
     if extra:      # 辅助数据放在最新 K 线之前，最新行情仍然在最底部（注意力最高的位置）
@@ -474,18 +588,29 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     return system, user
 
 
-def state_to_text(state) -> str:
+def state_to_text(state, ai_managed_exit: bool = False) -> str:
     if state.position is not None:
         p = state.position
         units = float(getattr(p, "units", 1.0) or 1.0)
-        text = (f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
-                f"tp1={p.tp1:.2f} tp2={p.tp2:.2f} "
-                f"合并批次={units:g} "
-                f"{'(TP1已平半仓，止损锁定，只能延伸TP2)' if p.half_closed else '(止损锁定，只能延伸TP1或TP2)'}")
+        if ai_managed_exit:
+            dynamic = (
+                f"当前 AI 止盈线={p.ai_tp:.2f}"
+                if float(getattr(p, "ai_tp", 0.0) or 0.0) > 0
+                else "当前未画 AI 止盈线"
+            )
+            text = (f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
+                    f"合并批次={units:g} "
+                    f"（止损锁定；无硬 TP1；{dynamic}；自动决策禁止 close）")
+        else:
+            text = (f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
+                    f"tp1={p.tp1:.2f} tp2={p.tp2:.2f} "
+                    f"合并批次={units:g} "
+                    "（止损锁定，只能向盈利方向延伸 TP1；TP1 命中即全平）")
         if state.pending is not None and state.pending.side == p.side:
             o = state.pending
             text += (f"\n已挂同向加仓单: {o.kind} {o.side} 入场{o.entry:.2f}"
-                     "（成交后合并进原仓位并共享原止损止盈；可 cancel 撤销）")
+                     + ("（成交后合并进原仓位并共享原止损；可 cancel 撤销）" if ai_managed_exit
+                        else "（成交后合并进原仓位并共享原止损止盈；可 cancel 撤销）"))
         elif state.pending is not None and state.pending.side != p.side:
             o = state.pending
             text += (f"\n已挂反向平仓单: {o.kind} {o.side} 触发价{o.entry:.2f}"
@@ -493,6 +618,80 @@ def state_to_text(state) -> str:
         return text
     if state.pending is not None:
         o = state.pending
+        if ai_managed_exit:
+            return (f"挂单: {o.kind} {o.side} 入场{o.entry:.2f} 止损{o.sl:.2f} "
+                    "（无硬 TP1，成交后过含费保本线由 AI 决定何时平仓）")
         return (f"挂单: {o.kind} {o.side} 入场{o.entry:.2f} 止损{o.sl:.2f} "
                 f"tp1={o.tp1:.2f} tp2={o.tp2:.2f}")
     return "空仓，无挂单。"
+
+
+TAKE_PROFIT_SYSTEM = """你是持仓风险管理员。现在只做一件事：为同一笔已有持仓画一条动态止盈线。
+不要改变开仓方向、入场价或止损，也不要输出平仓指令。
+
+规则：
+1. 多单的 tp_line 必须同时高于当前价和含费保本线；空单的 tp_line 必须同时低于当前价和含费保本线。
+2. 止盈线是交易所条件单价格，价格触及就会全仓平仓，因此必须参考真实结构位、ATR、近期高低点、EMA、成交量和动能，不能为了“多赚一点”画在明显无法到达的位置。
+3. 如果给出了“同一仓位上一次越线时的快照”，必须把上次和本次行情做比较：上次是否很快跌回成本、阻力/支撑是否移动、ATR和动能是否扩大。若上次刚越线就被打回，本次应更重视压力/支撑和回撤风险；只有结构延续且动能增强时才把线放得更远。
+4. 每次重新越过含费保本线都是独立画线机会。不要因上次目标价而机械照抄。
+5. 止盈线必须避开费用区，并给交易所价格舍入留出至少一个最小价位。
+
+只输出一个 JSON，不要其他文字：
+{"tp_line": 数字, "reason": "一两句，说明结构位、与上次越线相比的变化以及为何选这个价格"}
+"""
+
+
+def build_take_profit_prompt(ctx: pd.DataFrame, state, current_price: float,
+                             breakeven_price: float, current_snapshot: dict,
+                             previous_snapshot: dict | None = None, *,
+                             include_flow: bool = True, extra: str = "") -> tuple[str, str]:
+    base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
+    pos = state.position
+    side = "多单" if pos.side == "buy" else "空单"
+    system = TAKE_PROFIT_SYSTEM
+    parts = [
+        f"【当前持仓】{side}，入场 {pos.entry:.10g}，止损 {pos.sl:.10g}，"
+        f"当前价 {current_price:.10g}，含费保本线 {breakeven_price:.10g}。"
+    ]
+    if previous_snapshot:
+        previous = json.dumps(
+            previous_snapshot, ensure_ascii=False, separators=(",", ":"),
+            default=str,
+        )
+        parts.append(
+            "【同一仓位上一次越过含费保本线时的行情快照】\n" + previous +
+            "\n请明确比较它与本次快照：价格结构、ATR/EMA、成交量/动能及上次越线后的表现。"
+        )
+    else:
+        parts.append(
+            "【上次越线快照】这是本仓位第一次越过含费保本线，没有旧快照可比较；"
+            "请按本次行情独立画线。"
+        )
+    current = json.dumps(
+        current_snapshot, ensure_ascii=False, separators=(",", ":"),
+        default=str,
+    )
+    parts.append("【本次越线时的行情快照】\n" + current)
+    m15_close = int(ctx["time"].iloc[-1]) + C.BASE_TF_SEC
+    h1 = h1_text(m15_close, include_flow=include_flow)
+    if h1:
+        parts.append(
+            f"【大周期 {high}（已收盘；0=最新）】\n" + h1
+        )
+    if extra:
+        parts.append("【辅助数据（参考）】\n" + extra)
+    if include_flow:
+        pv_txt = cvd_pivots_text(ctx, C.CONTEXT_BARS)
+        if pv_txt:
+            parts.append(
+                f"【当前周期 {base} 近期波段与 CVD 对照】\n" + pv_txt
+            )
+    parts.append(
+        f"【当前周期 {base} 已收盘 K 线（0=最新）】\n" +
+        bars_to_text(ctx, C.CONTEXT_BARS, include_flow=include_flow)
+    )
+    parts.append(
+        f"硬性检查：{side}的 tp_line 必须在当前价 {current_price:.10g} 和"
+        f"含费保本线 {breakeven_price:.10g} 的盈利一侧，否则会被程序打回。"
+    )
+    return system, "\n\n".join(parts)

@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # 同时监控多个市场：仅在这里改为 True 后重启服务。每路都可能产生模型费用。
-MULTI_MARKET_ENABLED = False
+MULTI_MARKET_ENABLED = True
 
 # 数据路径
 M15_PATH = Path(r"D:\MT5_K线数据\XAUUSD_M15.parquet")
@@ -33,7 +33,7 @@ HIGH_TF_LABEL = "H1"
 
 # 当前周期 -> 自动配的大周期（币安 interval 名）
 TF_PAIR = {
-    "1m": "15m", "5m": "30m", "15m": "1h", "30m": "2h", "1h": "4h", "4h": "1d",
+    "1m": "30m", "5m": "30m", "15m": "1h", "30m": "2h", "1h": "4h", "4h": "1d",
 }
 TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
               "2h": 7200, "4h": 14400, "1d": 86400}
@@ -49,7 +49,7 @@ def set_timeframe(base_interval: str):
     return high_interval
 
 # 预设品种（也可手动输入，程序会去币安核对）
-PRESET_SYMBOLS = ["XAUUSDT", "XAGUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT"]
+PRESET_SYMBOLS = ["XAUUSDT", "XAGUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT", "ANTUSDT"]
 
 def _load_dates(path):
     """本地 JSON：train_end、sample_start、sample_end，均为 YYYY-MM-DD（UTC）。
@@ -78,6 +78,8 @@ ATR_PERIOD = 14
 ATR_MULT = 0.75                 # 区间宽度 = 上/下价 ± ATR_MULT * ATR（默认各 0.75 ATR，总带宽 1.5 ATR）
 MIN_TP1_ATR = 3.0               # TP1 距入场至少这么多个 ATR；不够则打回让 AI 重选（用户定：3 个 ATR）
 MAX_TP1_RETRY = 2               # TP1 不够时最多重试几次；仍不够则保持 AI 的决策
+MIN_STOP_ATR = 2.0              # 止损至少离入场 2 个 ATR，避免被正常波动扫掉
+MIN_STOP_PCT = 0.004            # 止损至少离入场 0.4% 的价格
 # 实盘统一止损上限（相对入场价的比例）。回测默认不启用；币安实盘启动时
 # 按执行配置设置，例如 20x 时单笔保证金最大亏损 10% => 最大价格止损 0.5%。
 MAX_STOP_PCT = None

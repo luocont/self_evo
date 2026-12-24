@@ -10,6 +10,7 @@ import collections
 import dataclasses
 import json
 import logging
+import math
 import re
 import os
 import threading
@@ -23,12 +24,11 @@ import pandas as pd
 from sim import config as C, data as D, cards as CARDS, labels as LAB
 from sim import llm as LLM
 from web import orderflow as OF
-from sim.engine import EpisodeRunner
+from sim.engine import EpisodeRunner, ExecutionCosts, Order, ZonePlan
 from sim.ai_decider import AIDecider
 from sim.chart_data import _chart_data
 from . import binance_feed as F
 from . import binance_spot as SPOT
-from . import cn_futures_feed as CN
 from . import heat as HEAT
 from . import mt5_feed as MT5
 from . import tradingview_feed as TV
@@ -42,7 +42,7 @@ BOOT_M15 = 400
 BOOT_H1 = 200
 HISTORY_KEEP = 20
 STREAM_LOG_KEEP = 6
-POLL_SEC = 1.5
+POLL_SEC = 0.5
 MAX_CATCHUP = 8          # 较长积压仅补算已有订单，不追发过期信号
 
 
@@ -61,7 +61,7 @@ class _NoRedirect(HTTPRedirectHandler):
 def _format_feishu_order(symbol: str, interval: str, order, reason: str,
                          *, reverse_exit: bool = False, previous_order=None) -> str:
     side = "做多" if order.side == "buy" else "做空"
-    kind = "突破单" if order.kind == "stop" else "限价单"
+    kind = "市价复投" if order.kind == "market" else ("突破单" if order.kind == "stop" else "限价单")
     if reverse_exit:
         updated = previous_order is not None and previous_order.side == order.side
         title = "【模拟反向平仓挂单更新】" if updated else "【模拟反向平仓挂单】"
@@ -190,15 +190,12 @@ def load_settings(path: Path | None = SETTINGS_FILE) -> dict:
 
 
 DEFAULT_SOURCE = "binance_spot"
-DEFAULT_MARKET_SOURCE = "cn_futures"  # 新部署默认国内期货，已有设置优先。
-SOURCES = [("cn_futures", "国内期货"), (DEFAULT_SOURCE, "币安现货"), ("binance", "币安合约"),
-           ("mt5", "MetaTrader 5 (MT5)"), ("tradingview", "TradingView")]
+DEFAULT_MARKET_SOURCE = DEFAULT_SOURCE  # 新部署默认币安现货 XAUTUSDT，已有设置优先。
+SOURCES = [(DEFAULT_SOURCE, "币安现货"), ("binance", "币安合约"), ("mt5", "MetaTrader 5 (MT5)"),
+           ("tradingview", "TradingView")]
 _SOURCE_NAMES = dict(SOURCES)
-_FEEDS = {"cn_futures": CN, DEFAULT_SOURCE: SPOT, "binance": F, "mt5": MT5, "tradingview": TV}
+_FEEDS = {DEFAULT_SOURCE: SPOT, "binance": F, "mt5": MT5, "tradingview": TV}
 _BINANCE_SOURCES = {DEFAULT_SOURCE, "binance"}
-_BINANCE_EXECUTION_SYMBOLS = {"SOLUSDT": "SOLUSDT", "XAUUSDT": "XAUUSDT"}
-
-
 def _normalize_symbol(symbol: str, source: str) -> str | None:
     symbol = symbol.strip()
     if source == "tradingview":
@@ -206,8 +203,6 @@ def _normalize_symbol(symbol: str, source: str) -> str | None:
     if source in _BINANCE_SOURCES:
         symbol = symbol.upper()
         pattern = r"[A-Z0-9]{3,20}"
-    elif source == "cn_futures":
-        return CN.normalize_symbol(symbol)
     else:
         pattern = r"[A-Za-z0-9_.#&+/-]{1,64}"
     return symbol if re.fullmatch(pattern, symbol) else None
@@ -277,9 +272,6 @@ class LiveEngine:
         self.pyramid_add_enabled = True         # 默认开启持仓期间同向加仓
         self.feishu_webhook_url = ""
         self._restore_settings()                # 读回上次设置页存的值（没有就用默认）
-        if self.source == "cn_futures":
-            self.orderflow_on = False
-            self.heat_ai_on = False
         prefix = f'.heat_{instance_id}' if instance_id else '.heat'
         if instance_id and heat_cache:
             heat_cache = heat_cache.with_name(f'{prefix}_cache.jsonl')
@@ -310,6 +302,8 @@ class LiveEngine:
         self._binance_last_snapshot: dict | None = None
         self._last_binance_sync_error = ""
         self._binance_close_pending = False
+        self._reenter_after_tp1 = False
+        self._reentry_margin_usdt = None
         self._poll_wakeup = threading.Event()
         self._worker_wakeup = threading.Event()
         LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
@@ -385,7 +379,7 @@ class LiveEngine:
         symbol = str(getattr(self, "symbol", "") or "").upper()
         if not symbol:
             return None
-        return _BINANCE_EXECUTION_SYMBOLS.get(symbol)
+        return symbol
 
     def _binance_execution_state(self) -> dict:
         symbol = self._binance_execution_symbol()
@@ -434,6 +428,12 @@ class LiveEngine:
             if self._checkpoint_path and self._checkpoint_path.exists():
                 try:
                     m = checkpoint.restore(self, self._checkpoint_path, m)
+                    if self.runner is not None:
+                        # 旧存档可能带 0 成本：统一按当前含费保本口径重算，且启用 AI 动态止盈。
+                        self.runner.ai_managed_exit = True
+                        self.runner.costs = ExecutionCosts(
+                            commission=FEE_BREAKEVEN_RATE * 10000.0
+                        )
                     self._restored_id = self.runner.episode_id
                 except Exception as exc:
                     self.runner = self.ai = None
@@ -455,6 +455,7 @@ class LiveEngine:
                     side=pos.side, symbol=bin_symbol, price=self.price,
                     sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
                     half_closed=bool(pos.half_closed),
+                    ai_managed_exit=True,
                 )
 
     def _save_active(self):
@@ -467,6 +468,71 @@ class LiveEngine:
         else:
             checkpoint.write(path, checkpoint.snapshot(self))
         self._save_failed = False
+
+    def replay_failed_entry(self, episode_id: str) -> dict:
+        """在 AI 分析空闲时恢复失败挂单，避免决策并发覆盖刚恢复的本地状态。"""
+        if not self._context_lock.acquire(timeout=0.25):
+            return {"ok": False, "error": "AI 正在分析行情，请等待本轮结束后再恢复挂单"}
+        try:
+            return self._replay_failed_entry_locked(episode_id)
+        finally:
+            self._context_lock.release()
+
+    def _replay_failed_entry_locked(self, episode_id: str) -> dict:
+        """恢复当前未结束局被拒绝的入场挂单，并交给正常同步流程处理。"""
+        bin_symbol = self._binance_execution_symbol()
+        if not bin_symbol:
+            return {"ok": False, "error": "当前市场未启用币安执行"}
+        with self.lock:
+            runner = self.runner
+            if runner is None or runner.ep is None or runner.done:
+                return {"ok": False, "error": "当前没有可恢复的实盘局"}
+            if runner.ep.episode_id != episode_id:
+                return {
+                    "ok": False,
+                    "error": f"当前局为 {runner.ep.episode_id}，不是 {episode_id}",
+                }
+            state = runner.state
+            if state.position is not None or state.pending is not None:
+                return {"ok": False, "error": "当前局已有持仓或挂单，不能重复恢复"}
+            event = BNB.BRIDGE.failed_entry(episode_id, bin_symbol)
+            if event is None:
+                return {"ok": False, "error": "没有找到可恢复的失败入场记录"}
+            try:
+                order = Order(
+                    kind=str(event["kind"]),
+                    side=str(event["side"]),
+                    entry=float(event["entry"]),
+                    sl=float(event["sl"]),
+                    tp1=float(event["tp1"]),
+                    tp2=float(event["tp2"]),
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                return {"ok": False, "error": f"失败入场记录不完整：{exc}"}
+            state.pending = order
+            self._save_active()
+
+        queued = BNB.BRIDGE.enqueue(
+            "entry", episode_id, side=order.side, symbol=bin_symbol,
+            price=self.price, entry=order.entry, kind=order.kind,
+            sl=order.sl, tp1=order.tp1, tp2=order.tp2,
+            units=int(event.get("units") or 1),
+            ai_managed_exit=bool(getattr(runner, "ai_managed_exit", False)),
+        )
+        if not queued:
+            with self.lock:
+                if self.runner is runner and state.pending == order:
+                    state.pending = None
+                    self._save_active()
+            return {"ok": False, "error": "恢复挂单未能加入执行队列"}
+        return {
+            "ok": True,
+            "episode_id": episode_id,
+            "symbol": bin_symbol,
+            "kind": order.kind,
+            "side": order.side,
+            "entry": order.entry,
+        }
 
     def _h1_provider(self, m15_close_time: int, n: int | None):
         h = self.h1
@@ -484,7 +550,11 @@ class LiveEngine:
             self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
                                "t": int(time.time()), "phase": phase, "done": False}
             self.ai_busy = True
-            self.ai_task = {"plan": "开局判周期", "manual": "手动模拟决策"}.get(phase, "逐根决策")
+            self.ai_task = {
+                "plan": "开局判周期",
+                "manual": "手动模拟决策",
+                "take_profit": "画动态止盈线",
+            }.get(phase, "逐根决策")
             self.stream_cond.notify_all()
 
     def _make_sink(self, phase: str, try_idx: int = 0):
@@ -517,7 +587,11 @@ class LiveEngine:
         self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
                            "t": int(time.time()), "phase": phase, "done": False}
         self.ai_busy = True
-        self.ai_task = {"plan": "开局判周期", "manual": "手动模拟决策"}.get(phase, "逐根决策")
+        self.ai_task = {
+            "plan": "开局判周期",
+            "manual": "手动模拟决策",
+            "take_profit": "画动态止盈线",
+        }.get(phase, "逐根决策")
         self.stream_cond.notify_all()
 
     def _flush_stream(self):
@@ -727,7 +801,6 @@ class LiveEngine:
                     self.error = f"{name}行情获取失败：{e}"
                     self.connectivity_failed = (
                         (self.source == "binance" and isinstance(e, F.FeedUnavailable))
-                        or (self.source == "cn_futures" and isinstance(e, CN.FeedUnavailable))
                         or (self.source == "tradingview" and isinstance(e, TV.FeedUnavailable))
                     )
             delay = 15 if self.source == "tradingview" else (5 if self.m15 is None else POLL_SEC)
@@ -778,9 +851,19 @@ class LiveEngine:
             self._decision_requested = False
             return 1
         if self.runner is None or self.runner.done:
+            reenter = bool(getattr(self, "_reenter_after_tp1", False)
+                           and self.runner is not None and self.runner.done)
+            previous_plan = self.runner.plan if (reenter and self.runner is not None) else None
             if self.runner is not None and self.runner.done:
                 self._finalize(self.runner)
-            self._new_episode()
+            if reenter and previous_plan is not None and self.m15 is not None:
+                self._reenter_after_tp1 = False
+                self._new_reentry_episode(self.m15, previous_plan)
+                self._force_reentry_decide(self.m15)
+            else:
+                self._reenter_after_tp1 = False
+                self._reentry_margin_usdt = None
+                self._new_episode()
             return 0
         with self.lock:
             if len(self.queue) > MAX_CATCHUP:
@@ -788,6 +871,9 @@ class LiveEngine:
             j = self.queue[0] if self.queue else None
             df = self.m15
         if j is None:
+            tp_delay = self._check_ai_tp_crossing(df)
+            if tp_delay is not None:
+                return tp_delay
             if self._check_live_execution(df):
                 return 0
             if not self._decision_requested:
@@ -916,6 +1002,19 @@ class LiveEngine:
     def _notify_step_events(self, previous_order, previous_position,
                             previous_done: bool, previous_half_closed: bool, bar_close: float):
         # 按单根 K 线真实发生顺序推送：成交 → 半仓/平仓 → 修改止盈止损 → 新挂单/更新挂单
+        r = self.runner
+        if (r is not None and r.done and not previous_done and r.ep is not None
+                and r.ep.outcome == "止盈" and self._binance_execution_active()):
+            try:
+                status = BNB.BRIDGE.status(self._binance_execution_symbol())
+                self._reentry_margin_usdt = (
+                    status.get("effective_margin_usdt")
+                    or status.get("planned_margin_usdt")
+                    or status.get("margin_usdt")
+                )
+            except Exception:
+                self._reentry_margin_usdt = None
+            self._reenter_after_tp1 = True
         self._sync_binance_transition(previous_position, previous_done, previous_order)
         msgs = [
             m for m in (
@@ -941,6 +1040,7 @@ class LiveEngine:
             if pending.side != pos.side or pos.half_closed:
                 pending = None
         eid = r.ep.episode_id
+        ai_exit = bool(getattr(r, "ai_managed_exit", False))
         had = previous_position is not None
         has = pos is not None
         opened = not had and has
@@ -949,11 +1049,17 @@ class LiveEngine:
         units_added = had and has and pos_units > prev_units + 1e-9
         pending_units = int(round(pos_units + 1.0)) if (pending is not None and has) else None
         if pending is not None:
+            extra = {}
+            if getattr(self, "_reentry_margin_usdt", None):
+                extra["margin_usdt"] = float(self._reentry_margin_usdt)
+                extra["wait_only"] = True
             BNB.BRIDGE.enqueue(
                 "entry", eid, side=pending.side, symbol=bin_symbol,
                 price=self.price, entry=pending.entry, kind=pending.kind,
                 sl=pending.sl, tp1=pending.tp1, tp2=pending.tp2,
                 units=pending_units,
+                ai_managed_exit=ai_exit,
+                **extra,
             )
         elif (previous_order is not None and pending is None
               and not opened and not units_added
@@ -964,25 +1070,32 @@ class LiveEngine:
                 price=self.price, entry=previous_order.entry, kind=previous_order.kind,
                 sl=previous_order.sl, tp1=previous_order.tp1, tp2=previous_order.tp2,
                 units=cancel_units,
+                ai_managed_exit=ai_exit,
             )
         if opened:
             BNB.BRIDGE.enqueue(
                 "open", eid, side=pos.side, symbol=bin_symbol, price=self.price,
                 sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                ai_tp=float(getattr(pos, "ai_tp", 0.0) or 0.0),
                 half_closed=bool(pos.half_closed),
+                ai_managed_exit=ai_exit,
             )
             for unit in range(2, int(round(pos_units)) + 1):
                 BNB.BRIDGE.enqueue(
                     "add", eid, side=pos.side, symbol=bin_symbol, price=self.price,
                     sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                    ai_tp=float(getattr(pos, "ai_tp", 0.0) or 0.0),
                     half_closed=bool(pos.half_closed), units=unit,
+                    ai_managed_exit=ai_exit,
                 )
         elif units_added:
             for unit in range(int(round(prev_units)) + 1, int(round(pos_units)) + 1):
                 BNB.BRIDGE.enqueue(
                     "add", eid, side=pos.side, symbol=bin_symbol, price=self.price,
                     sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                    ai_tp=float(getattr(pos, "ai_tp", 0.0) or 0.0),
                     half_closed=bool(pos.half_closed), units=unit,
+                    ai_managed_exit=ai_exit,
                 )
         half_event = (
             has and pos.half_closed and (not had or not previous_position.half_closed)
@@ -991,25 +1104,31 @@ class LiveEngine:
             BNB.BRIDGE.enqueue(
                 "half", eid, side=pos.side, symbol=bin_symbol, price=self.price,
                 sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2, half_closed=True,
+                ai_tp=float(getattr(pos, "ai_tp", 0.0) or 0.0),
+                ai_managed_exit=ai_exit,
             )
         modified = (
             has and had and not r.done and not opened and not half_event
             and any(
                 getattr(pos, field) != getattr(previous_position, field)
-                for field in ("sl", "tp1", "tp2")
+                for field in ("sl", "tp1", "tp2", "ai_tp")
             )
         )
         if modified:
             BNB.BRIDGE.enqueue(
                 "protect", eid, side=pos.side, symbol=bin_symbol, price=self.price,
                 sl=pos.sl, tp1=pos.tp1, tp2=pos.tp2,
+                ai_tp=float(getattr(pos, "ai_tp", 0.0) or 0.0),
                 half_closed=bool(pos.half_closed),
+                ai_managed_exit=ai_exit,
             )
         if has and r.done and not previous_done:
-            BNB.BRIDGE.enqueue("close", eid, side=pos.side, symbol=bin_symbol, price=self.price)
+            BNB.BRIDGE.enqueue("close", eid, side=pos.side, symbol=bin_symbol, price=self.price,
+                               ai_managed_exit=ai_exit)
         elif had and not has:
             BNB.BRIDGE.enqueue("close", eid, side=previous_position.side,
-                               symbol=bin_symbol, price=self.price)
+                               symbol=bin_symbol, price=self.price,
+                               ai_managed_exit=ai_exit)
 
     def _binance_execution_active(self) -> bool:
         return bool(
@@ -1026,11 +1145,15 @@ class LiveEngine:
         if pos.side == "buy":
             if exit_px <= pos.sl + 1e-9:
                 return "止损"
+            if getattr(pos, "ai_tp", 0.0) and exit_px >= pos.ai_tp - 1e-9:
+                return "AI动态止盈"
             if exit_px >= pos.tp2 - 1e-9:
                 return "止盈"
         else:
             if exit_px >= pos.sl - 1e-9:
                 return "止损"
+            if getattr(pos, "ai_tp", 0.0) and exit_px <= pos.ai_tp + 1e-9:
+                return "AI动态止盈"
             if exit_px <= pos.tp2 + 1e-9:
                 return "止盈"
         return "交易所已平仓"
@@ -1081,6 +1204,7 @@ class LiveEngine:
                     BNB.BRIDGE.enqueue(
                         "close", episode_id, side=exchange_side,
                         symbol=bin_symbol, price=self.price,
+                        ai_managed_exit=bool(getattr(r, "ai_managed_exit", False)),
                     )
             else:
                 self.error = "币安仍有持仓但本局已结束，已暂停开新局，请人工检查"
@@ -1121,6 +1245,54 @@ class LiveEngine:
                         self.error = (
                             f"币安实际持仓方向 {exchange_side} 与本地挂单方向 {pending.side} 不一致"
                         )
+                elif snap.get("entry_closed"):
+                    exit_px = None
+                    try:
+                        raw_exit = snap.get("entry_close_price")
+                        if raw_exit is not None:
+                            exit_px = float(raw_exit)
+                    except (TypeError, ValueError):
+                        exit_px = None
+                    if exit_px is None:
+                        latest_exit = snap.get("latest_exit") or {}
+                        latest_result = latest_exit.get("result") or {}
+                        try:
+                            parsed = float(
+                                latest_result.get("avg_px")
+                                or latest_result.get("avgPrice")
+                                or 0
+                            )
+                            if parsed > 0:
+                                exit_px = parsed
+                        except (TypeError, ValueError):
+                            pass
+                    if exit_px is None:
+                        exit_px = float(
+                            bar["close"] if bar is not None
+                            else (
+                                self.price if self.price is not None
+                                else pending.entry
+                            )
+                        )
+                    if bar is None:
+                        bar = {
+                            "time": int(time.time()), "open": exit_px,
+                            "high": exit_px, "low": exit_px, "close": exit_px,
+                        }
+                    close_reason = str(snap.get("entry_close_reason") or "")
+                    outcome = (
+                        "成交后紧急平仓"
+                        if close_reason == "emergency_close"
+                        else "成交后交易所平仓"
+                    )
+                    changed = r.finish_live_entry_closed(
+                        bar_index, bar, exit_px, outcome=outcome,
+                    )
+                    if changed:
+                        _LOG.warning(
+                            "币安入场挂单成交后已平仓，已结束本地局 %s（%s）",
+                            episode_id, close_reason or outcome,
+                        )
                 elif snap.get("entry_rejected"):
                     reason = str(snap.get("reject_reason") or "币安拒单")
                     changed = r.rollback_live_pending(
@@ -1130,7 +1302,56 @@ class LiveEngine:
                     if changed:
                         _LOG.warning("币安拒单，已回滚本地挂单 %s：%s", episode_id, reason)
             elif pos is None and pending is None:
-                if (position is not None and episode.get("opened")
+                if (position is None and snap.get("entry_closed")
+                        and episode.get("opened")):
+                    exit_px = None
+                    try:
+                        raw_exit = snap.get("entry_close_price")
+                        if raw_exit is not None:
+                            exit_px = float(raw_exit)
+                    except (TypeError, ValueError):
+                        exit_px = None
+                    if exit_px is None:
+                        latest_exit = snap.get("latest_exit") or {}
+                        latest_result = latest_exit.get("result") or {}
+                        try:
+                            parsed = float(
+                                latest_result.get("avg_px")
+                                or latest_result.get("avgPrice")
+                                or 0
+                            )
+                            if parsed > 0:
+                                exit_px = parsed
+                        except (TypeError, ValueError):
+                            pass
+                    if exit_px is None:
+                        exit_px = float(
+                            bar["close"] if bar is not None
+                            else (
+                                self.price if self.price is not None
+                                else (episode.get("entry_price") or 1.0)
+                            )
+                        )
+                    if bar is None:
+                        bar = {
+                            "time": int(time.time()), "open": exit_px,
+                            "high": exit_px, "low": exit_px, "close": exit_px,
+                        }
+                    close_reason = str(snap.get("entry_close_reason") or "")
+                    outcome = (
+                        "成交后紧急平仓"
+                        if close_reason == "emergency_close"
+                        else "成交后交易所平仓"
+                    )
+                    changed = r.finish_live_entry_closed(
+                        bar_index, bar, exit_px, outcome=outcome,
+                    )
+                    if changed:
+                        _LOG.warning(
+                            "币安本局已成交后平仓，已结束本地空仓局 %s（%s）",
+                            episode_id, close_reason or outcome,
+                        )
+                elif (position is not None and episode.get("opened")
                         and not episode.get("flat")
                         and exchange_side in {"buy", "sell"}
                         and episode.get("sl") is not None
@@ -1322,6 +1543,197 @@ class LiveEngine:
         finally:
             self._set_busy(False)
 
+    @staticmethod
+    def _snapshot_number(value, digits=10):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(number):
+            return None
+        return round(number, digits)
+
+    def _ai_tp_snapshot(self, df, pos, price: float, breakeven: float) -> dict:
+        """保存越过含费保本线时的紧凑行情，供同一仓位下次越线比较。"""
+        def packed(frame, limit):
+            rows = []
+            for row in frame.tail(limit).to_dict("records"):
+                item = {
+                    "time": int(row.get("time") or 0),
+                    "open": self._snapshot_number(row.get("open")),
+                    "high": self._snapshot_number(row.get("high")),
+                    "low": self._snapshot_number(row.get("low")),
+                    "close": self._snapshot_number(row.get("close")),
+                }
+                for field in ("ema20", "atr", "volume", "quote_volume",
+                              "tick_volume", "taker_buy_volume"):
+                    value = self._snapshot_number(row.get(field))
+                    if value is not None:
+                        item[field] = value
+                rows.append(item)
+            return rows
+
+        atr = self._snapshot_number(df["atr"].iloc[-1]) if "atr" in df.columns else None
+        ema20 = (
+            self._snapshot_number(df["ema20"].iloc[-1])
+            if "ema20" in df.columns else None
+        )
+        forming = self.forming if isinstance(self.forming, dict) else {}
+        plan = self.runner.plan if self.runner is not None else None
+        return {
+            "captured_at_ms": int(time.time() * 1000),
+            "interval": self.interval,
+            "price": self._snapshot_number(price),
+            "fee_breakeven": self._snapshot_number(breakeven),
+            "atr": atr,
+            "ema20": ema20,
+            "forming_bar": {
+                key: self._snapshot_number(forming.get(key))
+                for key in ("open", "high", "low", "close", "volume")
+                if forming.get(key) is not None
+            },
+            "recent_bars": packed(df, 24),
+            "higher_timeframe_bars": packed(self.h1, 8) if self.h1 is not None else [],
+            "plan": {
+                "cycle": getattr(plan, "cycle", ""),
+                "upper": self._snapshot_number(getattr(plan, "upper", None)),
+                "lower": self._snapshot_number(getattr(plan, "lower", None)),
+            },
+            "position": {
+                "side": pos.side,
+                "entry": self._snapshot_number(pos.entry),
+                "sl": self._snapshot_number(pos.sl),
+                "units": self._snapshot_number(getattr(pos, "units", 1.0)),
+            },
+            "cross_index": int(getattr(pos, "ai_tp_cross_count", 0) or 0) + 1,
+        }
+
+    def _check_ai_tp_crossing(self, df):
+        """轻量监测含费保本线；只在越线时调用 AI，回落后撤掉旧止盈并保留越线快照。"""
+        now = time.monotonic()
+        clear_previous = None
+        with self.lock:
+            r = self.runner
+            if (r is None or r.done or not r.active or r.skip_left or r.ep is None
+                    or not getattr(r, "ai_managed_exit", False)):
+                return None
+            pos = r.state.position
+            if pos is None:
+                return None
+            raw_price = self.price
+            if raw_price is None and isinstance(self.forming, dict):
+                raw_price = self.forming.get("close")
+            price = self._snapshot_number(raw_price)
+            breakeven = _fee_breakeven_price(pos.entry, pos.side)
+            if price is None or breakeven is None:
+                return None
+            favorable = price > breakeven if pos.side == "buy" else price < breakeven
+            if not favorable:
+                if float(getattr(pos, "ai_tp", 0.0) or 0.0) > 0 or getattr(pos, "ai_tp_armed", False):
+                    clear_previous = dataclasses.replace(pos)
+                    pos.ai_tp = 0.0
+                    pos.ai_tp_armed = False
+                    pos.ai_tp_updated_at = int(time.time() * 1000)
+                    self._save_active()
+                else:
+                    return None
+            elif getattr(pos, "ai_tp_armed", False) and float(getattr(pos, "ai_tp", 0.0) or 0.0) > 0:
+                return None
+            elif float(getattr(pos, "ai_tp", 0.0) or 0.0) > 0:
+                # 极端恢复场景下只清掉未确认的旧线，下一次轮询再重新画。
+                clear_previous = dataclasses.replace(pos)
+                pos.ai_tp = 0.0
+                pos.ai_tp_armed = False
+                pos.ai_tp_updated_at = int(time.time() * 1000)
+                self._save_active()
+            elif now < float(getattr(self, "_ai_tp_retry_after", 0.0) or 0.0):
+                return 0.5
+
+        if clear_previous is not None:
+            self._sync_binance_transition(clear_previous, False)
+            return 0.0
+
+        with self.lock:
+            r = self.runner
+            pos = r.state.position if r is not None else None
+            if (r is None or pos is None or r.done or not r.active
+                    or not getattr(r, "ai_managed_exit", False)):
+                return None
+            raw_price = self.price
+            if raw_price is None and isinstance(self.forming, dict):
+                raw_price = self.forming.get("close")
+            price = self._snapshot_number(raw_price)
+            breakeven = _fee_breakeven_price(pos.entry, pos.side)
+            if price is None or breakeven is None:
+                return None
+            favorable = price > breakeven if pos.side == "buy" else price < breakeven
+            if not favorable:
+                return 0.5
+            runner_ref = r
+            ai = self.ai
+            if ai is None:
+                return None
+            ctx = df.tail(C.CONTEXT_BARS).reset_index(drop=True).copy()
+            current_snapshot = self._ai_tp_snapshot(df, pos, price, breakeven)
+            previous_snapshot = dict(
+                getattr(pos, "ai_tp_last_cross_snapshot", {}) or {}
+            )
+            side, entry = pos.side, float(pos.entry)
+
+        tick_size = 0.0
+        try:
+            tick_size = float(BNB.BRIDGE._instrument(
+                self._binance_execution_symbol()
+            ).get("tick_size") or 0.0)
+        except Exception:
+            tick_size = 0.0
+
+        self._set_busy(True, "画动态止盈线")
+        try:
+            result = ai.decide_take_profit(
+                ctx, runner_ref.state, price, breakeven,
+                current_snapshot, previous_snapshot, tick_size=tick_size,
+            )
+        except Exception as exc:
+            self._ai_tp_retry_after = time.monotonic() + 3.0
+            _LOG.warning("动态止盈线 AI 调用失败，3 秒后重试：%s", exc)
+            return 0.5
+        finally:
+            self._set_busy(False)
+
+        if result is None:
+            self._ai_tp_retry_after = time.monotonic() + 2.0
+            return 0.5
+        tp_line, reason = result
+        with self.lock:
+            r = self.runner
+            pos = r.state.position if r is not None else None
+            if (r is not runner_ref or pos is None or r.done or not r.active
+                    or pos.side != side or abs(float(pos.entry) - entry) > 1e-9):
+                return None
+            live_raw = self.price
+            if live_raw is None and isinstance(self.forming, dict):
+                live_raw = self.forming.get("close")
+            live_price = self._snapshot_number(live_raw)
+            live_be = _fee_breakeven_price(pos.entry, pos.side)
+            still_favorable = (
+                live_price is not None and live_be is not None
+                and (live_price > live_be if pos.side == "buy" else live_price < live_be)
+            )
+            if not still_favorable:
+                self._ai_tp_retry_after = time.monotonic() + 1.0
+                return 0.5
+            previous = dataclasses.replace(pos)
+            pos.ai_tp = float(tp_line)
+            pos.ai_tp_armed = True
+            pos.ai_tp_cross_count = int(getattr(pos, "ai_tp_cross_count", 0) or 0) + 1
+            pos.ai_tp_last_cross_snapshot = current_snapshot
+            pos.ai_tp_last_reason = reason
+            pos.ai_tp_updated_at = int(time.time() * 1000)
+            self._save_active()
+        self._sync_binance_transition(previous, False)
+        return 0.0
+
     def _check_live_execution(self, df) -> bool:
         """盘中实时检测挂单成交与止盈止损结算（不等当前未收盘 K 线结束）。"""
         with self.lock:
@@ -1453,6 +1865,74 @@ class LiveEngine:
             self._offline_end = -1
             self._save_active()
 
+    def _new_reentry_episode(self, df, previous_plan):
+        """TP1 全平后不重新等开局，沿用上一局区间并立即建立空仓新局。"""
+        last_idx = len(df) - 1
+        with self.lock:
+            self._prepare_ai(df, last_idx)
+            plan = ZonePlan(
+                cycle=previous_plan.cycle,
+                upper=float(previous_plan.upper),
+                lower=float(previous_plan.lower),
+                reason="TP1 全平后立即复投，沿用上一局区间。",
+                skip=0,
+            )
+            self.ai.last_cycle = plan.cycle
+            self.runner.plan = plan
+            self.runner._after_plan(df, last_idx)
+            self.queue = collections.deque(j for j in self.queue if j > last_idx)
+            self._plan_retry_index = None
+            self._offline_end = -1
+            self._save_active()
+
+    def _force_reentry_decide(self, df):
+        """TP1 全平后立即调用一次 AI 判断多空，并以市价单复投。"""
+        with self.lock:
+            r = self.runner
+            last_idx = len(df) - 1
+            stamp = int(df["time"].iloc[last_idx])
+            price = float(self.price or df["close"].iloc[last_idx])
+            ctx = df.tail(C.CONTEXT_BARS).reset_index(drop=True)
+        if r is None:
+            return
+        self._set_busy(True, "TP1后AI复投")
+        try:
+            r.prepare_decision(price)
+            dec = self.ai.decide(
+                ctx, r.state, phase="reentry",
+                force_reentry=True, reentry_price=price,
+            )
+            if (dec.action not in ("place_stop", "place_limit")
+                    or dec.side not in ("buy", "sell")
+                    or not dec.entry or not dec.sl or not dec.tp1):
+                self.error = "TP1 后立即复投未获得有效 AI 挂单，暂不追单，等待下一次决策。"
+                self._reentry_margin_usdt = None
+                return
+            dec.reason = "TP1 全平后立即复投：" + (dec.reason or "")
+            with self.lock:
+                switching = bool(self.switch_req and any(
+                    self.switch_req[k] != getattr(self, k)
+                    for k in ("source", "symbol", "interval")
+                ))
+                if self.paused or switching or self.queue or int(self.m15["time"].iloc[-1]) != stamp:
+                    self.error = "行情或运行状态已变化，TP1 后立即复投未执行。"
+                    self._reentry_margin_usdt = None
+                    return
+                if not r.commit_decision(df, last_idx, dec, manual=True):
+                    self.error = "TP1 后立即复投参数未通过风控，保持空仓等待下一次决策。"
+                    self._reentry_margin_usdt = None
+                    return
+                if r.state.pending is None:
+                    self.error = "TP1 后立即复投挂单参数无效，保持空仓等待下一次决策。"
+                    self._reentry_margin_usdt = None
+                    return
+                self._last_action_time = stamp
+                self._save_active()
+            self._notify_step_events(None, None, False, False, price)
+        finally:
+            self._set_busy(False)
+            self._reentry_margin_usdt = None
+
     def _begin_episode(self, df, last_idx: int):
         self._set_busy(True, "开局判周期")
         try:
@@ -1484,9 +1964,12 @@ class LiveEngine:
         self.ai.market_provider = self._market_context
         self.ai.flow_enabled = lambda: bool(self.orderflow_on)
         self.ai.add_enabled = lambda: bool(getattr(self, "pyramid_add_enabled", True))
+        self.ai.ai_managed_exit = True
         # 本地历史报价属于固定品种和周期，不能用于实时行情的同根先后判定。
         self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=False,
-                                    allow_same_side_add=bool(getattr(self, "pyramid_add_enabled", True)))
+                                    allow_same_side_add=bool(getattr(self, "pyramid_add_enabled", True)),
+                                    costs=ExecutionCosts(commission=FEE_BREAKEVEN_RATE * 10000.0),
+                                    ai_managed_exit=True)
         self.runner.entry_fill_gate = self._binance_entry_fill_gate
         self._binance_last_snapshot = None
 
@@ -1500,19 +1983,66 @@ class LiveEngine:
     def _abandon(self, why: str):
         r = self.runner
         bin_symbol = self._binance_execution_symbol()
-        if (bin_symbol and r is not None and r.ep is not None
-                and r.state.pending is not None):
+        if r is not None and r.ep is not None and not r.done:
             order = r.state.pending
-            BNB.BRIDGE.enqueue(
-                "cancel_entry", r.ep.episode_id, side=order.side,
-                symbol=bin_symbol, price=self.price, entry=order.entry,
-                kind=order.kind, sl=order.sl, tp1=order.tp1, tp2=order.tp2,
-            )
-        if bin_symbol and r is not None and r.ep is not None and r.state.position is not None:
-            BNB.BRIDGE.enqueue(
-                "close", r.ep.episode_id, side=r.state.position.side,
-                symbol=bin_symbol, price=self.price,
-            )
+            position = r.state.position
+            if order is not None and bin_symbol:
+                BNB.BRIDGE.enqueue(
+                    "cancel_entry", r.ep.episode_id, side=order.side,
+                    symbol=bin_symbol, price=self.price, entry=order.entry,
+                    kind=order.kind, sl=order.sl, tp1=order.tp1, tp2=order.tp2,
+                    ai_managed_exit=bool(getattr(r, "ai_managed_exit", False)),
+                )
+            if position is not None and bin_symbol:
+                BNB.BRIDGE.enqueue(
+                    "close", r.ep.episode_id, side=position.side,
+                    symbol=bin_symbol, price=self.price,
+                    ai_managed_exit=bool(getattr(r, "ai_managed_exit", False)),
+                )
+            if order is not None or position is not None:
+                last = (
+                    self.m15.iloc[-1]
+                    if self.m15 is not None and len(self.m15) else None
+                )
+                forming = self.forming
+                price = self.price or (
+                    position.entry if position is not None
+                    else order.entry if order is not None else 1.0
+                )
+                if forming is not None:
+                    bar = {
+                        "time": int(forming.get("time", time.time())),
+                        "open": float(forming.get("open", price)),
+                        "high": float(forming.get("high", price)),
+                        "low": float(forming.get("low", price)),
+                        "close": float(forming.get("close", price)),
+                    }
+                elif last is not None:
+                    bar = {
+                        "time": int(last["time"]),
+                        "open": float(last["open"]),
+                        "high": float(last["high"]),
+                        "low": float(last["low"]),
+                        "close": float(last["close"]),
+                    }
+                else:
+                    now = int(time.time())
+                    bar = {"time": now, "open": float(price),
+                           "high": float(price), "low": float(price),
+                           "close": float(price)}
+                j = (
+                    int(len(self.m15) - 1)
+                    if self.m15 is not None and len(self.m15) else 0
+                )
+                if order is not None:
+                    r.rollback_live_pending(
+                        j, bar, reason=f"切换市场，撤销挂单：{why}",
+                    )
+                if position is not None:
+                    r.finish_live_exchange(
+                        j, bar, float(price),
+                        outcome="切换市场平仓", record_result=False,
+                    )
         if r is not None and r.ep is not None:
             if not r.done:
                 r._finish(why)
@@ -1690,13 +2220,6 @@ class LiveEngine:
                 sym = MT5.cached_symbol(sym)
             except ValueError as exc:
                 return {'ok': False, 'error': str(exc)}
-        if target == 'cn_futures' and sym not in _presets(target):
-            try:
-                CN.price(sym)
-            except CN.FeedUnavailable:
-                return {'ok': False, 'error': '国内期货行情暂时不可用'}
-            except Exception:
-                return {'ok': False, 'error': f'国内期货行情不可用或未找到合约：{sym}'}
         # MT5 与 TradingView 在行情线程连接；离线时仍能保存并切回。
         if target in _BINANCE_SOURCES and sym not in _presets(target) and (target, sym) != (self.source, self.symbol):
             try:
@@ -1713,8 +2236,6 @@ class LiveEngine:
             self.switch_req = {"source": target, "symbol": sym, "interval": iv, "analyze_now": analyze_now}
             if left_binance:
                 self.heat_ai_on = False
-                if target == "cn_futures":
-                    self.orderflow_on = False
                 if save_on_change:
                     self._save_settings()
             elif entered_binance:
@@ -1945,6 +2466,7 @@ class LiveEngine:
                 "stream_timeouts": timeouts,
                 "symbol": self.symbol, "interval": self.interval, "high_interval": self.high_interval,
                 "source": self.source, "presets": _presets(self.source), "intervals": list(C.TF_PAIR.keys()),
+                "ai_managed_exit": bool(getattr(r, "ai_managed_exit", False)),
                 "price": self.price, "atr_mult": C.ATR_MULT,
                 "atr": (float(self.m15["atr"].iloc[-1])
                         if self.m15 is not None and len(self.m15)
@@ -2051,11 +2573,32 @@ class LiveEngine:
         return t or {}
 
 
+FEE_BREAKEVEN_RATE = 0.0005
+
+
+def _fee_breakeven_price(entry, side, fee_rate=FEE_BREAKEVEN_RATE):
+    """含双边手续费的保本平仓价；开仓、平仓均按 Taker 费率估算。"""
+    try:
+        entry = float(entry)
+        fee_rate = float(fee_rate)
+    except (TypeError, ValueError):
+        return None
+    if entry <= 0 or fee_rate < 0 or fee_rate >= 1:
+        return None
+    if side == "buy":
+        return entry * (1.0 + fee_rate) / (1.0 - fee_rate)
+    if side == "sell":
+        return entry * (1.0 - fee_rate) / (1.0 + fee_rate)
+    return None
+
+
 def _pos(p, price, risk) -> dict:
     d = dataclasses.asdict(p)
     if price is not None and risk:
         d["float_R"] = round(((price - p.entry) if p.side == "buy" else (p.entry - price)) / risk, 3)
     d["risk"] = risk
+    d["fee_breakeven_price"] = _fee_breakeven_price(p.entry, p.side)
+    d["fee_breakeven_rate"] = FEE_BREAKEVEN_RATE
     return d
 
 

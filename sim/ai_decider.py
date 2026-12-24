@@ -32,6 +32,7 @@ class AIDecider:
         self.market_context = {}
         self.flow_enabled = None        # 可选 callable()->bool，控制 K 线表是否附带 净量/cvd
         self.add_enabled = None         # 可选 callable()->bool，控制提示词是否允许同向加仓
+        self.ai_managed_exit = False    # 实盘：关闭硬 TP1，过含费保本线后由 AI 决定是否平仓
         self.timeout_context = {}       # 当前轮次/持仓盈亏/尾段平仓资格（由引擎每根更新）
         self.stream_sink = None         # 兼容旧接口：callable(piece,kind)
         self.stream_open = None         # 实盘：callable(phase)，一根K线决策开始时开一段
@@ -201,9 +202,12 @@ class AIDecider:
         return ZonePlan(cycle=cycle, upper=upper, lower=lower,
                         reason=str(d.get("reason", "")), skip=skip)
 
-    def decide(self, ctx: pd.DataFrame, state: EpisodeState, *, phase: str = "decide") -> BarDecision:
+    def decide(self, ctx: pd.DataFrame, state: EpisodeState, *, phase: str = "decide",
+               force_reentry: bool = False,
+               reentry_price: float | None = None) -> BarDecision:
         # 用上一根模型报告的周期选 seed 和卡（第一根用开局 plan 的周期）。
         cycle = self.last_cycle
+        ai_exit = bool(getattr(self, "ai_managed_exit", False))
         self._observe(ctx)
         mode = 'manage' if state.position is not None else 'decide'
         cards_text = ""
@@ -212,14 +216,17 @@ class AIDecider:
             if self.market_context and 'market_context' in inspect.signature(self.card_provider).parameters:
                 kwargs['market_context'] = self.market_context
             cards_text = self.card_provider(cycle, self.around_time, **kwargs) or ""
-        state_text = P.state_to_text(state)
+        st_kw = {}
+        if "ai_managed_exit" in inspect.signature(P.state_to_text).parameters:
+            st_kw["ai_managed_exit"] = ai_exit
+        state_text = P.state_to_text(state, **st_kw)
         # 当前 ATR，用来量 TP1 够不够 MIN_TP1_ATR
         atr = 0.0
         try:
             atr = float(ctx["atr"].iloc[-1])
         except Exception:
             atr = 0.0
-        min_tp1_pts = C.MIN_TP1_ATR * atr        # 程序先算好 TP1 至少离入场多少点
+        min_tp1_pts = 0.0 if ai_exit else C.MIN_TP1_ATR * atr
         # 把"至少多少点"直接写进提示词，AI 不用自己估 ATR。
         inc_flow = self._include_flow()
         allow_add = self._include_add()
@@ -230,14 +237,66 @@ class AIDecider:
             dec_kw["allow_add"] = allow_add
         if "timeout_context" in inspect.signature(P.build_decide_prompt).parameters:
             dec_kw["timeout_context"] = self.timeout_context
+        if "ai_managed_exit" in inspect.signature(P.build_decide_prompt).parameters:
+            dec_kw["ai_managed_exit"] = ai_exit
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text, **dec_kw)
         if self.market_context:
             user = '在决策JSON中增加 flow_effect 字符串，简述市场证据如何影响本次动作；没有影响写 none。\n' + user
+        if force_reentry:
+            try:
+                rp = float(reentry_price or ctx["close"].iloc[-1])
+            except (TypeError, ValueError, KeyError, IndexError):
+                rp = 0.0
+            user += (
+                "\n\n【TP1 止盈后立即复投】上一笔持仓已触及 TP1 并全部平仓，当前空仓。"
+                "本轮只判断下一笔该做多还是做空，并立即提交一张等待触发的挂单，不是立即持仓："
+                "必须从 buy / sell 中选一个方向，action 只能填 place_stop 或 place_limit，"
+                f"当前价 {rp:.8g}，请给出尚未触发的 entry 挂单价以及 sl、tp1。"
+                "多单：place_stop 的 entry 必须高于当前价，place_limit 的 entry 必须低于当前价；"
+                "空单：place_stop 的 entry 必须低于当前价，place_limit 的 entry 必须高于当前价。"
+                "禁止输出 hold、cancel、close、modify，禁止把 entry 填成当前市价。只输出 JSON。"
+            )
         self._begin_turn(phase, system, user, cards_text)
         d, raw = self._ask_json(system, user, self.mtd, phase)
         # TP1 最小 ATR 校验（仅空仓开新单时校验；持仓反向单仅作平仓触发，不校验 TP1）
         extra_user = user
-        if d is not None and atr > 0 and state.position is None:
+        if force_reentry and d is not None:
+            def _valid_reentry(dd):
+                action = dd.get("action")
+                side = dd.get("side")
+                entry = _f(dd.get("entry"))
+                sl = _f(dd.get("sl"))
+                tp1 = _f(dd.get("tp1"))
+                if (action not in ("place_stop", "place_limit")
+                        or side not in ("buy", "sell")
+                        or not entry or not sl or rp <= 0
+                        or (not ai_exit and not tp1)):
+                    return False
+                if side == "buy":
+                    if not (sl < entry) or (tp1 and not entry < tp1):
+                        return False
+                    return entry > rp if action == "place_stop" else entry < rp
+                if not (sl > entry) or (tp1 and not entry > tp1):
+                    return False
+                return entry < rp if action == "place_stop" else entry > rp
+
+            for _ in range(C.MAX_TP1_RETRY):
+                if _valid_reentry(d):
+                    break
+                extra_user = user + (
+                    "\n\n【复投重试】上次输出不是有效的等待触发挂单。"
+                    f"必须二选一输出 buy 或 sell，action 只能 place_stop/place_limit，当前价={rp:.8g}；"
+                    "多单需 sl<entry<tp1，空单需 sl>entry>tp1；"
+                    "buy stop 必须在当前价上方、buy limit 在下方；"
+                    "sell stop 必须在当前价下方、sell limit 在上方。只输出 JSON。"
+                )
+                d2, raw2 = self._ask_json(system, extra_user, self.mtd, phase)
+                if d2 is None:
+                    break
+                d, raw = d2, raw2
+            if _valid_reentry(d):
+                d = dict(d)
+        if d is not None and atr > 0 and state.position is None and not ai_exit:
             for _ in range(C.MAX_TP1_RETRY):
                 a = d.get("action")
                 if a not in ("place_stop", "place_limit"):
@@ -283,6 +342,74 @@ class AIDecider:
             lower=_f(d.get("lower")),
             reason=str(d.get("reason", "")),
         )
+
+    def decide_take_profit(self, ctx: pd.DataFrame, state: EpisodeState,
+                           current_price: float, breakeven_price: float,
+                           current_snapshot: dict,
+                           previous_snapshot: dict | None = None, *,
+                           tick_size: float = 0.0) -> tuple[float, str] | None:
+        """越过含费保本线时，仅为当前仓位画出一条交易所可执行的动态止盈线。"""
+        pos = state.position
+        if pos is None or pos.side not in ("buy", "sell"):
+            return None
+        try:
+            current = float(current_price)
+            breakeven = float(breakeven_price)
+            tick = max(float(tick_size or 0.0), 0.0)
+        except (TypeError, ValueError):
+            return None
+        if not all(math.isfinite(value) for value in (current, breakeven, tick)):
+            return None
+
+        self._observe(ctx)
+        include_flow = self._include_flow()
+        system, user = P.build_take_profit_prompt(
+            ctx, state, current, breakeven, current_snapshot,
+            previous_snapshot, include_flow=include_flow,
+            extra=self._extra("manage"),
+        )
+
+        def valid_line(data):
+            if not isinstance(data, dict):
+                return None
+            try:
+                line = float(data.get("tp_line"))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(line) or line <= 0:
+                return None
+            if pos.side == "buy":
+                floor = max(current, breakeven) + tick
+                return line if line >= floor else None
+            ceiling = min(current, breakeven) - tick
+            return line if line <= ceiling else None
+
+        self._begin_turn("take_profit", system, user)
+        last_user, raw, chosen, data = user, "", None, None
+        for attempt in range(max(1, int(C.MAX_TP1_RETRY))):
+            data, raw = self._ask_json(system, last_user, self.mtd, "take_profit")
+            chosen = valid_line(data)
+            if chosen is not None or data is None:
+                break
+            if attempt + 1 >= max(1, int(C.MAX_TP1_RETRY)):
+                break
+            side_text = "多单" if pos.side == "buy" else "空单"
+            invalid_line = data.get("tp_line")
+            last_user = user + (
+                "\n\n【止盈线被打回】上次 tp_line="
+                f"{invalid_line!r} 不符合可执行方向。当前{side_text}，"
+                f"current={current:.10g}，breakeven={breakeven:.10g}，tick={tick:.10g}。"
+                + ("多单必须高于 max(current, breakeven)，"
+                   if pos.side == "buy" else
+                   "空单必须低于 min(current, breakeven)，")
+                + "并留出至少一个最小价位。请重新结合结构位和上次越线快照只输出 JSON。"
+            )
+        self.last_trace.update(user=last_user, raw_output=raw)
+        self._end_turn()
+        if chosen is None:
+            return None
+        reason = str((data or {}).get("reason") or "")[:500]
+        return float(chosen), reason
 
     def _ask_json(self, system, user, max_tokens, phase):
         """调一次模型，取 JSON；偶发空输出重试一次。返回 (dict|None, 原始文本)。"""

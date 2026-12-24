@@ -171,10 +171,57 @@ async def api_binance_leverage(req: Request):
     except Exception:
         return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
     leverage = body.get("leverage") if isinstance(body, dict) else None
-    result = await run_in_threadpool(BNB.BRIDGE.set_next_leverage, leverage)
+    symbol = body.get("symbol") if isinstance(body, dict) else None
+    result = await run_in_threadpool(BNB.BRIDGE.set_next_leverage, leverage, symbol)
     return JSONResponse(
         result,
         status_code=200 if result.get("ok") else 400,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/binance-margin")
+async def api_binance_margin(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
+    margin = body.get("margin_usdt") if isinstance(body, dict) else None
+    symbol = body.get("symbol") if isinstance(body, dict) else None
+    result = await run_in_threadpool(BNB.BRIDGE.set_next_margin, margin, symbol)
+    return JSONResponse(
+        result,
+        status_code=200 if result.get("ok") else 400,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/binance/replay-failed-entry")
+async def api_binance_replay_failed_entry(req: Request):
+    """仅允许服务器本机恢复被拒入场单，避免公网接口触发实盘下单。"""
+    client_host = req.client.host if req.client is not None else ""
+    if client_host not in {"127.0.0.1", "::1"}:
+        return JSONResponse({"ok": False, "error": "只允许从服务器本机调用"}, status_code=403)
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "请求格式无效"}, status_code=400)
+    market_id = str(body.get("market_id") or "")
+    episode_id = str(body.get("episode_id") or "")
+    target = manager.engines.get(market_id) if manager is not None else engine
+    if target is None or not episode_id:
+        return JSONResponse({"ok": False, "error": "市场或局编号无效"}, status_code=400)
+    result = await run_in_threadpool(target.replay_failed_entry, episode_id)
+    return JSONResponse(result, status_code=200 if result.get("ok") else 400)
+
+
+@app.get("/api/pnl")
+def api_pnl(force: bool = False):
+    target = manager.selected()[1] if manager is not None else engine
+    return JSONResponse(
+        BNB.BRIDGE.pnl_summary(force=force),
         headers={"Cache-Control": "no-store"},
     )
 
