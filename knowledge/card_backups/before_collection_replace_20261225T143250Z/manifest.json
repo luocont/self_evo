@@ -1,0 +1,144 @@
+{
+  "replaced_at_utc": "2026-12-25T14:32:50Z",
+  "action": "replace active experience cards; preserve previous active and archive cards",
+  "new_collection": {
+    "上涨通道.jsonl": {
+      "cards": 60,
+      "bytes": 279674,
+      "sha256": "70e828c4ba29a55e2ad4ecdadbaf73d375717653f29048348aa35723fba19b94"
+    },
+    "下跌通道.jsonl": {
+      "cards": 60,
+      "bytes": 290468,
+      "sha256": "181f3a28e095847d7820f85b0c6ec403e15c46ec5dbac2e003ae799b05bf5543"
+    },
+    "极速上涨.jsonl": {
+      "cards": 60,
+      "bytes": 272140,
+      "sha256": "20683ce6831c1a942da283617f12f9bc7bd873fec8e48133121ce29de00976f6"
+    },
+    "极速下跌.jsonl": {
+      "cards": 60,
+      "bytes": 291925,
+      "sha256": "09658ab3f38e5fa4bb7fae571d6f2116e8878bd0186f06b57d16c4d8b250818d"
+    },
+    "震荡区间.jsonl": {
+      "cards": 60,
+      "bytes": 282540,
+      "sha256": "b0ae8c26e05d5c2a2ad3f0fd1a3435db9aedb0826e3cae976eccc758057016be"
+    }
+  },
+  "backup": {
+    "server_active_before": {
+      "上涨通道.jsonl": {
+        "cards": 43,
+        "bytes": 1762771,
+        "sha256": "c55150d57bcbc9bc371527d949c7d42224383792a19de08056064fcec36befcd"
+      },
+      "下跌通道.jsonl": {
+        "cards": 8,
+        "bytes": 290045,
+        "sha256": "327bb3029d4f57e96f73f698063b71628ef5688bd68150db7de9b0e1c75d0501"
+      },
+      "极速上涨.jsonl": {
+        "cards": 23,
+        "bytes": 965042,
+        "sha256": "5818018fe331aa6442607df9f963c1a39d7b420368e7ba00a611a74f8acf5895"
+      },
+      "极速下跌.jsonl": {
+        "cards": 16,
+        "bytes": 722365,
+        "sha256": "56da7e466b4b0da30a17b29b5936e46add0e2e31b661aa674be79f66bee431e0"
+      },
+      "震荡区间.jsonl": {
+        "cards": 27,
+        "bytes": 969472,
+        "sha256": "de15ea8459207aa7faa7956f828406366e71c2a0dff7dafadb40ee86ebff2991"
+      }
+    },
+    "repo_active_before": {
+      "上涨通道.jsonl": {
+        "cards": 25,
+        "bytes": 901389,
+        "sha256": "0c83a21d4897c47473fd853cbab1f723b7e4abe472883b3d2a3aa0a3baff47fa"
+      },
+      "下跌通道.jsonl": {
+        "cards": 5,
+        "bytes": 158999,
+        "sha256": "8da6239e2b8870cefebac10aff1b00bfaec69e9e22eca8a683991dfcac1ee291"
+      },
+      "极速上涨.jsonl": {
+        "cards": 17,
+        "bytes": 734147,
+        "sha256": "7f183703b7601fbf3493cb55aee66173a324d7578acd1199617e1bb23b165e69"
+      },
+      "极速下跌.jsonl": {
+        "cards": 12,
+        "bytes": 525179,
+        "sha256": "87458171c87a6b72ca3040adcbc8e3955a175274e4b59ea030575ead0ef0e78f"
+      },
+      "震荡区间.jsonl": {
+        "cards": 20,
+        "bytes": 672869,
+        "sha256": "94536bb14078882a3c1a80addbc0e6d1763828a0f080f08209a065519c3799f5"
+      }
+    },
+    "server_compressed_out_before": {
+      "上涨通道.jsonl": {
+        "cards": 48,
+        "bytes": 782367,
+        "sha256": "2f14e8ea8a36c6d71aa80b4136e2bb40074ffe6f3a029718eba043bb97d7545b"
+      },
+      "下跌通道.jsonl": {
+        "cards": 60,
+        "bytes": 1415300,
+        "sha256": "783a4cf360929716ca8e0ff0722d93d42c627490bd519d3e06f5705d9f9133fd"
+      },
+      "极速上涨.jsonl": {
+        "cards": 12,
+        "bytes": 261110,
+        "sha256": "dcafdb295f8b705cba0dc1c298a172e67bce350810782b469d2872a1c70d2bab"
+      },
+      "极速下跌.jsonl": {
+        "cards": 29,
+        "bytes": 575228,
+        "sha256": "2a0aef69595f3bf24d6ae6f0fb6f5211156b629527698e08f41bd079f583672b"
+      },
+      "震荡区间.jsonl": {
+        "cards": 33,
+        "bytes": 829296,
+        "sha256": "e21bcb0f11b3a01ba4534ff856fae970ec018042c20c41ea32c3a6ab43d261c8"
+      }
+    },
+    "repo_compressed_out_before": {
+      "上涨通道.jsonl": {
+        "cards": 48,
+        "bytes": 782367,
+        "sha256": "2f14e8ea8a36c6d71aa80b4136e2bb40074ffe6f3a029718eba043bb97d7545b"
+      },
+      "下跌通道.jsonl": {
+        "cards": 60,
+        "bytes": 1415300,
+        "sha256": "783a4cf360929716ca8e0ff0722d93d42c627490bd519d3e06f5705d9f9133fd"
+      },
+      "极速上涨.jsonl": {
+        "cards": 12,
+        "bytes": 261110,
+        "sha256": "dcafdb295f8b705cba0dc1c298a172e67bce350810782b469d2872a1c70d2bab"
+      },
+      "极速下跌.jsonl": {
+        "cards": 29,
+        "bytes": 575228,
+        "sha256": "2a0aef69595f3bf24d6ae6f0fb6f5211156b629527698e08f41bd079f583672b"
+      },
+      "震荡区间.jsonl": {
+        "cards": 33,
+        "bytes": 829296,
+        "sha256": "e21bcb0f11b3a01ba4534ff856fae970ec018042c20c41ea32c3a6ab43d261c8"
+      }
+    }
+  },
+  "source_dir": "C:/Users/11630/Downloads/经验卡合集",
+  "runtime_path": "/home/ubuntu/self-evolving-trader-binance/knowledge/cards",
+  "server_runtime_backup": "/home/ubuntu/self-evolving-trader-binance/knowledge/card_backups/before_collection_replace_20261225T143250Z"
+}
